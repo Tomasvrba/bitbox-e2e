@@ -1,5 +1,7 @@
 use super::*;
-use anyhow::ensure;
+use crate::wire::*;
+use anyhow::{anyhow, ensure};
+use bitbox_api::error::{BitBoxError, Error as DeviceError};
 use serde_json::{json, Value};
 
 const KEYPATH: &str = "m/44'/60'/0'/0/0";
@@ -237,5 +239,237 @@ fn driver_events_serialize_to_wire() -> Result<()> {
         let got = serde_json::to_string(&event)?;
         ensure!(got == want, "{event:?} serialized as {got}, want {want}");
     }
+    Ok(())
+}
+
+fn cli(args: &[&str], env_port: Option<&str>) -> Result<CliArgs> {
+    parse_args(args.iter().map(ToString::to_string), env_port)
+}
+
+fn want(endpoint: Option<&str>) -> CliArgs {
+    CliArgs {
+        scenario_path: PathBuf::from("s.json"),
+        endpoint: endpoint.map(str::to_owned),
+    }
+}
+
+#[test]
+fn cli_accepts_every_endpoint_form() -> Result<()> {
+    let local = Some("127.0.0.1:15424");
+    let cases: [(&[&str], Option<&str>, Option<&str>); 9] = [
+        (&["s.json"], None, None),
+        (&["s.json"], Some(""), None),
+        (
+            &["s.json", "127.0.0.1:15423"],
+            None,
+            Some("127.0.0.1:15423"),
+        ),
+        (&["s.json", "sim.local:9000"], None, Some("sim.local:9000")),
+        (&["s.json", "15424"], None, local),
+        (&["s.json", "--port", "15424"], None, local),
+        (&["--port", "15424", "s.json"], None, local),
+        (&["--port=15424", "s.json"], None, local),
+        (&["s.json"], Some("15424"), local),
+    ];
+    for (args, env_port, endpoint) in cases {
+        let got = cli(args, env_port)?;
+        ensure!(
+            got == want(endpoint),
+            "{args:?} {env_port:?} parsed as {got:?}"
+        );
+    }
+    ensure!(cli(&["s.json", "--port", "15424"], Some("1"))? == want(local));
+    ensure!(cli(&["s.json", "sim:1"], Some("2"))? == want(Some("sim:1")));
+    Ok(())
+}
+
+#[test]
+fn cli_rejects_bad_arguments() -> Result<()> {
+    let cases: [(&[&str], Option<&str>); 14] = [
+        (&[], None),
+        (&["--port", "15424"], None),
+        (&["s.json", "--port", "0"], None),
+        (&["s.json", "--port=abc"], None),
+        (&["s.json", "--port", "70000"], None),
+        (&["s.json", "0"], None),
+        (&["s.json", "--foo"], None),
+        (&["s.json", "--port"], None),
+        (&["s.json", "--port", "1", "--port=2"], None),
+        (&["s.json", "15424", "--port", "1"], None),
+        (&["s.json", "15424", "extra"], None),
+        (&["s.json", "localhost"], None),
+        (&["s.json", ":15424"], None),
+        (&["s.json"], Some("nope")),
+    ];
+    for (args, env_port) in cases {
+        let got = cli(args, env_port);
+        ensure!(got.is_err(), "{args:?} {env_port:?} parsed as {got:?}");
+    }
+    ensure!(cli(&["s.json", "host:0"], None).is_err());
+    ensure!(cli(&["s.json"], Some("0")).is_err());
+    Ok(())
+}
+
+#[test]
+fn num_is_minimal_big_endian() -> Result<()> {
+    for (wire, want) in [
+        ("0x00", &[][..]),
+        ("0x0000", &[]),
+        ("0x0001", &[1]),
+        ("0x01", &[1]),
+        ("0x3b9aca00", &[0x3b, 0x9a, 0xca, 0x00]),
+        ("00ff", &[0xff]),
+        ("", &[]),
+    ] {
+        let got = num(wire)?;
+        ensure!(got == want, "{wire} encoded as {got:?}");
+    }
+    ensure!(num("zz").is_err() && num("0x1").is_err());
+    Ok(())
+}
+
+#[test]
+fn parse_psbt_rejects_non_psbts() -> Result<()> {
+    ensure!(parse_psbt(&empty_psbt_hex()?)?.inputs.is_empty());
+    ensure!(parse_psbt("zz").is_err() && parse_psbt("0xdeadbeef").is_err());
+    Ok(())
+}
+
+#[test]
+fn signature_count_sums_every_kind() -> Result<()> {
+    use bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey};
+    use bitcoin::taproot::{LeafVersion, TapLeafHash};
+    let mut psbt = parse_psbt(&empty_psbt_hex()?)?;
+    ensure!(signature_count(&psbt) == 0);
+
+    let secp = Secp256k1::new();
+    let msg = Message::from_digest([2; 32]);
+    let keys = [
+        SecretKey::from_slice(&[1; 32])?,
+        SecretKey::from_slice(&[3; 32])?,
+    ];
+    let ecdsa = |sk: &SecretKey| bitcoin::ecdsa::Signature::sighash_all(secp.sign_ecdsa(&msg, sk));
+    let keypair = Keypair::from_secret_key(&secp, &keys[0]);
+    let schnorr = bitcoin::taproot::Signature {
+        signature: secp.sign_schnorr_no_aux_rand(&msg, &keypair),
+        sighash_type: bitcoin::TapSighashType::Default,
+    };
+    let leaf = TapLeafHash::from_script(&bitcoin::ScriptBuf::new(), LeafVersion::TapScript);
+
+    let mut signed = bitcoin::psbt::Input::default();
+    for sk in &keys {
+        let pk = bitcoin::PublicKey::new(sk.public_key(&secp));
+        signed.partial_sigs.insert(pk, ecdsa(sk));
+    }
+    signed.tap_key_sig = Some(schnorr);
+    let mut script_signed = bitcoin::psbt::Input::default();
+    let leaf_key = (keypair.x_only_public_key().0, leaf);
+    script_signed.tap_script_sigs.insert(leaf_key, schnorr);
+    psbt.inputs = vec![signed, bitcoin::psbt::Input::default(), script_signed];
+    ensure!(signature_count(&psbt) == 4);
+    Ok(())
+}
+
+#[test]
+fn conversions_reject_malformed_values() -> Result<()> {
+    ensure!(keypath(KEYPATH)?.to_vec().len() == 5);
+    ensure!(keypath("m/x").is_err() && keypath("").is_err());
+    ensure!(address(&"ab".repeat(19)).is_err() && address(&"ab".repeat(21)).is_err());
+    ensure!(xpub(&test_xpub()?).is_ok() && xpub("xpub-nope").is_err());
+    let bad_fingerprint = json!({"type": "policy", "policy": "wsh(pk(@0/**))",
+        "keys": [{"root_fingerprint": "deadbeef00", "xpub": test_xpub()?}]});
+    let bad_keypath = json!({"type": "policy", "policy": "wsh(pk(@0/**))",
+        "keys": [{"keypath": "m/x", "xpub": test_xpub()?}]});
+    for wire in [bad_fingerprint, bad_keypath] {
+        ensure!(script_config(&serde_json::from_value(wire)?).is_err());
+    }
+    Ok(())
+}
+
+fn sink(input: &[u8], handshake: bool) -> EventSink<Vec<u8>, &[u8]> {
+    EventSink {
+        out: Vec::new(),
+        input,
+        handshake,
+    }
+}
+
+#[test]
+fn event_sink_writes_json_lines() -> Result<()> {
+    let mut events = sink(b"", false);
+    events.start_step("pairing")?;
+    ensure!(events.end_step("pairing", Ok(StepResult::Empty {}))?);
+    events.emit(&DriverEvent::Done { ok: true })?;
+    let want = concat!(
+        r#"{"event":"step-start","step":"pairing"}"#,
+        "\n",
+        r#"{"event":"step-end","step":"pairing","result":{}}"#,
+        "\n",
+        r#"{"event":"done","ok":true}"#,
+        "\n",
+    );
+    ensure!(
+        events.out == want.as_bytes(),
+        "{:?}",
+        String::from_utf8(events.out)
+    );
+    Ok(())
+}
+
+#[test]
+fn handshake_reads_one_ack_per_step() -> Result<()> {
+    let mut events = sink(b"ack\nack\n", true);
+    events.start_step("a")?;
+    ensure!(
+        events.input == b"ack\n",
+        "first step read more than its ack"
+    );
+    events.start_step("b")?;
+    ensure!(
+        events.start_step("c").is_err(),
+        "step started after stdin closed"
+    );
+    let mut no_handshake = sink(b"", false);
+    no_handshake.start_step("a")?;
+    Ok(())
+}
+
+#[test]
+fn errors_render_on_one_line() -> Result<()> {
+    let device = || anyhow::Error::from(DeviceError::BitBox(BitBoxError::UserAbort));
+    ensure!(format_error(&device()) == "bitbox error: aborted by the user");
+    let chained = device().context("signing");
+    ensure!(format_error(&chained) == "signing: bitbox error: aborted by the user");
+    ensure!(format_error(&anyhow!("base").context("outer")) == "outer: base");
+    let bad_keypath = format_error(&keypath("m/x").err().context("keypath accepted")?);
+    ensure!(
+        bad_keypath.starts_with(r#"invalid keypath "m/x": "#),
+        "{bad_keypath}"
+    );
+
+    let mut events = sink(b"", false);
+    ensure!(!events.abort("sign", device())?);
+    let want = concat!(
+        r#"{"event":"step-end","step":"sign","error":"bitbox error: aborted by the user"}"#,
+        "\n",
+        r#"{"event":"done","ok":false}"#,
+        "\n",
+    );
+    ensure!(
+        events.out == want.as_bytes(),
+        "{:?}",
+        String::from_utf8(events.out)
+    );
+    Ok(())
+}
+
+#[test]
+fn step_names_cover_every_variant() -> Result<()> {
+    let scenario: Scenario = serde_json::from_value(every_step()?)?;
+    let names: Vec<&str> = scenario.steps.iter().map(step_name).collect();
+    ensure!(
+        names == ["addr", "legacy", "eip1559", "msg", "typed", "psbt"],
+        "{names:?}"
+    );
     Ok(())
 }

@@ -1,250 +1,392 @@
-//! Usage: bitbox-e2e-driver <scenario.json>, a scenario in the wire format of
-//! `bitbox_e2e/domain/driver_schema.py`. Semantic checks belong to the device under test: firmware
-//! test vectors include requests it must reject, such as `chain_id: 0`.
+//! Runs a scenario against a `BitBox02` simulator and prints one JSON event per line on stdout.
+//!
+//! Usage: bitbox-e2e-driver <scenario.json> [endpoint|port] [--port <port>]
+//!
+//! The simulator defaults to `BITBOX_SIM_PORT` on 127.0.0.1, then to bitbox-api's 127.0.0.1:15423.
+//! With `E2E_HANDSHAKE=1` the driver waits for one stdin line after each step-start, so the harness
+//! can attribute simulator output to steps without racing two pipes.
 
-use anyhow::{anyhow, bail, Context, Result};
-use bitbox_api::{btc, pb};
-use serde::{Deserialize, Serialize};
+mod wire;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Scenario {
-    steps: Vec<Step>,
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, ensure, Context, Result};
+use bitbox_api::pb;
+use bitbox_api::runtime::TokioRuntime;
+use wire::{
+    address, bytes, forced_config, format_error, keypath, num, parse_psbt, script_config,
+    signature_count, step_name, Coin, DriverEvent, DriverStepOutcome, FormatUnit, Registration,
+    Scenario, Step, StepResult,
+};
+
+type PairedBitBox = bitbox_api::PairedBitBox<TokioRuntime>;
+
+const USAGE: &str = "usage: bitbox-e2e-driver <scenario.json> [endpoint|port] [--port <port>]";
+
+#[derive(Debug, PartialEq)]
+struct CliArgs {
+    scenario_path: PathBuf,
+    endpoint: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
-enum Step {
-    EthAddress {
-        name: String,
-        chain_id: u64,
-        keypath: String,
-        #[serde(default)]
-        display: bool,
-    },
-    EthSign {
-        name: String,
-        chain_id: u64,
-        keypath: String,
-        nonce: String,
-        gas_price: String,
-        gas_limit: String,
-        recipient: String,
-        value: String,
-        data: String,
-    },
-    // kebab-case alone would make this `eth-sign1559`.
-    #[serde(rename = "eth-sign-1559")]
-    EthSign1559 {
-        name: String,
-        chain_id: u64,
-        keypath: String,
-        nonce: String,
-        max_priority_fee_per_gas: String,
-        max_fee_per_gas: String,
-        gas_limit: String,
-        recipient: String,
-        value: String,
-        data: String,
-    },
-    EthSignMessage {
-        name: String,
-        chain_id: u64,
-        keypath: String,
-        message: String,
-    },
-    // `typed_data` is the EIP-712 JSON object as dapps pass it to eth_signTypedData_v4.
-    EthSignTypedData {
-        name: String,
-        chain_id: u64,
-        keypath: String,
-        typed_data: serde_json::Value,
-    },
-    // Mirrors bitbox-api-rs tests/test_btc_psbt.rs, so firmware BTC test vectors run unchanged.
-    // Registrations run first as their own step `<name>-register`.
-    BtcSignPsbt {
-        name: String,
-        coin: Coin,
-        psbt: String,
-        #[serde(default)]
-        registrations: Vec<Registration>,
-        #[serde(default)]
-        force_script_config: Option<ScriptConfigWithKeypath>,
-        #[serde(default)]
-        format_unit: FormatUnit,
-    },
+fn port(s: &str) -> Result<u16> {
+    match s.parse() {
+        Ok(0) | Err(_) => bail!("invalid port {s:?}, want 1-65535"),
+        Ok(port) => Ok(port),
+    }
 }
 
-/// A `snake_case` wire enum whose variants map one to one onto the bitbox-api protobuf enum `$pb`.
-macro_rules! pb_enum {
-    ($(#[$attr:meta])* $name:ident => $pb:ty { $($(#[$v:meta])* $variant:ident),+ }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        $(#[$attr])*
-        enum $name { $($(#[$v])* $variant),+ }
+fn local(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
 
-        // `allow`, not `expect`: `script_config` already reaches two of these before Wave 1.
-        #[cfg_attr(not(test), allow(dead_code, reason = "Wave 1 runner"))]
-        impl $name {
-            fn to_pb(self) -> $pb {
-                match self { $(Self::$variant => <$pb>::$variant),+ }
-            }
+/// A bare port means 127.0.0.1; anything else must be `host:port`.
+fn endpoint(s: &str) -> Result<String> {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(local(port(s)?));
+    }
+    let (host, p) = s
+        .rsplit_once(':')
+        .with_context(|| format!("invalid endpoint {s:?}, want host:port or port"))?;
+    ensure!(!host.is_empty(), "invalid endpoint {s:?}: empty host");
+    port(p)?;
+    Ok(s.to_owned())
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(
+    args: I,
+    env_sim_port: Option<&str>,
+) -> Result<CliArgs> {
+    let mut args = args.into_iter();
+    let (mut scenario_path, mut target) = (None, None);
+    while let Some(arg) = args.next() {
+        let next = if arg == "--port" {
+            local(port(&args.next().context("--port needs a value")?)?)
+        } else if let Some(value) = arg.strip_prefix("--port=") {
+            local(port(value)?)
+        } else if arg.starts_with('-') {
+            bail!("unknown option {arg:?}\n{USAGE}");
+        } else if scenario_path.is_none() {
+            scenario_path = Some(PathBuf::from(arg));
+            continue;
+        } else {
+            ensure!(target.is_none(), "unexpected argument {arg:?}\n{USAGE}");
+            endpoint(&arg)?
+        };
+        ensure!(
+            target.replace(next).is_none(),
+            "more than one simulator endpoint\n{USAGE}"
+        );
+    }
+    let endpoint = match (target, env_sim_port) {
+        (None, Some(p)) if !p.is_empty() => Some(local(port(p).context("BITBOX_SIM_PORT")?)),
+        (target, _) => target,
+    };
+    let scenario_path = scenario_path.context(USAGE)?;
+    Ok(CliArgs {
+        scenario_path,
+        endpoint,
+    })
+}
+
+struct EventSink<W, R> {
+    out: W,
+    input: R,
+    handshake: bool,
+}
+
+impl<W: Write, R: BufRead> EventSink<W, R> {
+    fn emit(&mut self, event: &DriverEvent) -> Result<()> {
+        serde_json::to_writer(&mut self.out, event)?;
+        self.out.write_all(b"\n")?;
+        self.out.flush().context("writing event to stdout")
+    }
+
+    fn start_step(&mut self, step: &str) -> Result<()> {
+        self.emit(&DriverEvent::StepStart {
+            step: step.to_owned(),
+        })?;
+        if self.handshake {
+            let read = self.input.read_line(&mut String::new());
+            ensure!(
+                read? > 0,
+                "stdin closed before the handshake for step {step:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Emits the step-end event and returns whether the step succeeded.
+    fn end_step(&mut self, step: &str, result: Result<StepResult>) -> Result<bool> {
+        let ok = result.is_ok();
+        let outcome = match result {
+            Ok(result) => DriverStepOutcome::Ok { result },
+            Err(err) => DriverStepOutcome::Err {
+                error: format_error(&err),
+            },
+        };
+        let step = step.to_owned();
+        self.emit(&DriverEvent::StepEnd { step, outcome })?;
+        Ok(ok)
+    }
+
+    fn abort(&mut self, step: &str, err: anyhow::Error) -> Result<bool> {
+        self.end_step(step, Err(err))?;
+        self.emit(&DriverEvent::Done { ok: false })?;
+        Ok(false)
+    }
+}
+
+async fn pair<W: Write, R: BufRead>(
+    endpoint: Option<&str>,
+    sink: &mut EventSink<W, R>,
+) -> Result<Result<PairedBitBox>> {
+    let noise = Box::new(bitbox_api::NoiseConfigNoCache {});
+    let bitbox = bitbox_api::BitBox::<TokioRuntime>::from_simulator(endpoint, noise)
+        .await
+        .context("connecting to simulator")?;
+    sink.start_step("pairing")?;
+    let pairing = match bitbox.unlock_and_pair().await {
+        Ok(pairing) => pairing,
+        Err(err) => return Ok(Err(err.into())),
+    };
+    sink.emit(&DriverEvent::PairingCode {
+        code: pairing.get_pairing_code(),
+    })?;
+    Ok(pairing.wait_confirm().await.map_err(Into::into))
+}
+
+async fn btc_register(bb: &PairedBitBox, coin: Coin, registrations: &[Registration]) -> Result<()> {
+    for r in registrations {
+        let config = script_config(&r.script_config)?;
+        let kp = r.keypath.as_deref().map(keypath).transpose()?;
+        if !bb
+            .btc_is_script_config_registered(coin.to_pb(), &config, kp.as_ref())
+            .await?
+        {
+            let xpub_type = pb::btc_register_script_config_request::XPubType::AutoXpubTpub;
+            bb.btc_register_script_config(
+                coin.to_pb(),
+                &config,
+                kp.as_ref(),
+                xpub_type,
+                Some(&r.name),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_step(bb: &PairedBitBox, step: &Step) -> Result<StepResult> {
+    let case = Some(pb::EthAddressCase::Mixed);
+    let signature = match step {
+        Step::EthAddress {
+            chain_id,
+            keypath: kp,
+            display,
+            ..
+        } => {
+            let address = bb.eth_address(*chain_id, &keypath(kp)?, *display).await?;
+            return Ok(StepResult::Address { address });
+        }
+        Step::EthSign {
+            chain_id,
+            keypath: kp,
+            nonce,
+            gas_price,
+            gas_limit,
+            recipient,
+            value,
+            data,
+            ..
+        } => {
+            let tx = bitbox_api::eth::Transaction {
+                nonce: num(nonce)?,
+                gas_price: num(gas_price)?,
+                gas_limit: num(gas_limit)?,
+                recipient: address(recipient)?,
+                value: num(value)?,
+                data: bytes(data)?,
+            };
+            bb.eth_sign_transaction(*chain_id, &keypath(kp)?, &tx, case)
+                .await?
+        }
+        Step::EthSign1559 {
+            chain_id,
+            keypath: kp,
+            nonce,
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
+            gas_limit,
+            recipient,
+            value,
+            data,
+            ..
+        } => {
+            let tx = bitbox_api::eth::EIP1559Transaction {
+                chain_id: *chain_id,
+                nonce: num(nonce)?,
+                max_priority_fee_per_gas: num(max_priority_fee_per_gas)?,
+                max_fee_per_gas: num(max_fee_per_gas)?,
+                gas_limit: num(gas_limit)?,
+                recipient: address(recipient)?,
+                value: num(value)?,
+                data: bytes(data)?,
+            };
+            bb.eth_sign_1559_transaction(&keypath(kp)?, &tx, case)
+                .await?
+        }
+        Step::EthSignMessage {
+            chain_id,
+            keypath: kp,
+            message,
+            ..
+        } => {
+            bb.eth_sign_message(*chain_id, &keypath(kp)?, message.as_bytes())
+                .await?
+        }
+        Step::EthSignTypedData {
+            chain_id,
+            keypath: kp,
+            typed_data,
+            ..
+        } => {
+            let json = typed_data.to_string();
+            bb.eth_sign_typed_message(*chain_id, &keypath(kp)?, &json, true)
+                .await?
+        }
+        Step::BtcSignPsbt {
+            coin,
+            psbt,
+            force_script_config,
+            format_unit,
+            ..
+        } => {
+            let force = force_script_config
+                .as_ref()
+                .map(forced_config)
+                .transpose()?;
+            return btc_sign(bb, *coin, psbt, force, *format_unit).await;
         }
     };
-}
-
-pb_enum!(Coin => pb::BtcCoin { Btc, Tbtc, Ltc });
-pb_enum!(#[derive(Default)] FormatUnit => pb::btc_sign_init_request::FormatUnit {
-    #[default] Default, Sat
-});
-pb_enum!(SimpleScriptType => pb::btc_script_config::SimpleType { P2wpkh, P2wpkhP2sh, P2tr });
-pb_enum!(MultisigScriptType => pb::btc_script_config::multisig::ScriptType { P2wsh, P2wshP2sh });
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Registration {
-    script_config: ScriptConfig,
-    keypath: Option<String>,
-    name: String,
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScriptConfigWithKeypath {
-    script_config: ScriptConfig,
-    keypath: String,
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ScriptConfig {
-    Simple {
-        script_type: SimpleScriptType,
-    },
-    Multisig {
-        threshold: u32,
-        xpubs: Vec<String>,
-        our_xpub_index: u32,
-        script_type: MultisigScriptType,
-    },
-    Policy {
-        policy: String,
-        keys: Vec<KeyOriginInfo>,
-    },
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyOriginInfo {
-    root_fingerprint: Option<String>,
-    keypath: Option<String>,
-    xpub: String,
-}
-
-/// One JSON line on stdout per event. The Wave 1 runner emits these.
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 1 runner"))]
-#[derive(Debug, Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-enum DriverEvent {
-    StepStart {
-        step: String,
-    },
-    PairingCode {
-        code: Option<String>,
-    },
-    StepEnd {
-        step: String,
-        #[serde(flatten)]
-        outcome: DriverStepOutcome,
-    },
-    Done {
-        ok: bool,
-    },
-}
-
-/// Exactly one of `result` or `error` is on the wire.
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 1 runner"))]
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum DriverStepOutcome {
-    Ok { result: StepResult },
-    Err { error: String },
-}
-
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 1 runner"))]
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum StepResult {
-    Pairing { version: String },
-    Address { address: String },
-    Signature { signature: String },
-    BtcSignatures { signatures_added: u64 },
-    Empty {},
-}
-
-// Byte fields are hex, optionally 0x-prefixed.
-fn bytes(s: &str) -> Result<Vec<u8>> {
-    hex::decode(s.trim_start_matches("0x")).with_context(|| format!("{s:?} is not hex"))
-}
-
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 1 runner"))]
-fn address(s: &str) -> Result<[u8; 20]> {
-    bytes(s)?
-        .try_into()
-        .map_err(|b: Vec<u8>| anyhow!("address {s:?} has {} bytes, want 20", b.len()))
-}
-
-fn keypath(s: &str) -> Result<bitbox_api::Keypath> {
-    bitbox_api::Keypath::try_from(s).with_context(|| format!("invalid keypath {s:?}"))
-}
-
-fn xpub(s: &str) -> Result<bitcoin::bip32::Xpub> {
-    s.parse().with_context(|| format!("invalid xpub {s:?}"))
-}
-
-fn key_origin(k: &KeyOriginInfo) -> Result<btc::KeyOriginInfo> {
-    let fingerprint = k.root_fingerprint.as_deref().map(str::parse).transpose();
-    Ok(btc::KeyOriginInfo {
-        root_fingerprint: fingerprint.with_context(|| format!("invalid fingerprint in {k:?}"))?,
-        keypath: k.keypath.as_deref().map(keypath).transpose()?,
-        xpub: xpub(&k.xpub)?,
+    Ok(StepResult::Signature {
+        signature: hex::encode(signature),
     })
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "Wave 1 runner"))]
-fn script_config(c: &ScriptConfig) -> Result<pb::BtcScriptConfig> {
-    Ok(match c {
-        ScriptConfig::Simple { script_type } => btc::make_script_config_simple(script_type.to_pb()),
-        ScriptConfig::Multisig {
-            threshold,
-            xpubs,
-            our_xpub_index,
-            script_type,
-        } => {
-            let xpubs = xpubs.iter().map(|x| xpub(x)).collect::<Result<Vec<_>>>()?;
-            btc::make_script_config_multisig(
-                *threshold,
-                &xpubs,
-                *our_xpub_index,
-                script_type.to_pb(),
-            )
-        }
-        ScriptConfig::Policy { policy, keys } => {
-            let keys = keys.iter().map(key_origin).collect::<Result<Vec<_>>>()?;
-            btc::make_script_config_policy(policy, &keys)
-        }
+async fn btc_sign(
+    bb: &PairedBitBox,
+    coin: Coin,
+    psbt: &str,
+    force: Option<pb::BtcScriptConfigWithKeypath>,
+    unit: FormatUnit,
+) -> Result<StepResult> {
+    let mut psbt = parse_psbt(psbt)?;
+    let before = signature_count(&psbt);
+    bb.btc_sign_psbt(coin.to_pb(), &mut psbt, force, unit.to_pb())
+        .await?;
+    let added = signature_count(&psbt).saturating_sub(before);
+    Ok(StepResult::BtcSignatures {
+        signatures_added: u64::try_from(added)?,
     })
 }
 
-fn main() -> Result<()> {
-    let path = std::env::args().nth(1).context("missing <scenario.json>")?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+async fn drive<W: Write, R: BufRead>(
+    endpoint: Option<&str>,
+    scenario: &Scenario,
+    sink: &mut EventSink<W, R>,
+) -> Result<bool> {
+    let bb = match pair(endpoint, sink).await? {
+        Ok(bb) => bb,
+        Err(err) => return sink.abort("pairing", err),
+    };
+    let version = bb.version().to_string();
+    sink.end_step("pairing", Ok(StepResult::Pairing { version }))?;
+
+    // The headless simulator boots unseeded; the graphical one is started with --preseed.
+    if !bb
+        .device_info()
+        .await
+        .context("reading device info")?
+        .initialized
+    {
+        sink.start_step("seed")?;
+        if let Err(err) = bb.restore_from_mnemonic().await {
+            return sink.abort("seed", err.into());
+        }
+        sink.end_step("seed", Ok(StepResult::Empty {}))?;
+    }
+
+    let mut ok = true;
+    for step in &scenario.steps {
+        if let Step::BtcSignPsbt {
+            name,
+            coin,
+            registrations,
+            ..
+        } = step
+        {
+            if !registrations.is_empty() {
+                let reg_step = format!("{name}-register");
+                sink.start_step(&reg_step)?;
+                let registered = btc_register(&bb, *coin, registrations).await;
+                if !sink.end_step(&reg_step, registered.map(|()| StepResult::Empty {}))? {
+                    ok = false;
+                    continue;
+                }
+            }
+        }
+        sink.start_step(step_name(step))?;
+        ok &= sink.end_step(step_name(step), run_step(&bb, step).await)?;
+    }
+    sink.emit(&DriverEvent::Done { ok })?;
+    Ok(ok)
+}
+
+fn run() -> Result<bool> {
+    let args = std::env::args_os().skip(1).map(|a| {
+        a.into_string()
+            .map_err(|a| anyhow::anyhow!("argument {} is not UTF-8", a.display()))
+    });
+    let args = args.collect::<Result<Vec<_>>>()?;
+    let env_port = match std::env::var("BITBOX_SIM_PORT") {
+        Ok(port) => Some(port),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(err) => return Err(err).context("BITBOX_SIM_PORT"),
+    };
+    let cli = parse_args(args, env_port.as_deref())?;
+    let path = cli.scenario_path.display();
+    let text =
+        std::fs::read_to_string(&cli.scenario_path).with_context(|| format!("reading {path}"))?;
     let scenario: Scenario =
         serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
-    bail!(
-        "{path}: parsed {} steps; running them on a simulator is implemented in Wave 1",
-        scenario.steps.len()
-    )
+
+    let handshake = std::env::var_os("E2E_HANDSHAKE").is_some_and(|v| !v.is_empty() && v != "0");
+    let mut sink = EventSink {
+        out: std::io::stdout().lock(),
+        input: std::io::stdin().lock(),
+        handshake,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .context("building tokio runtime")?;
+    runtime.block_on(drive(cli.endpoint.as_deref(), &scenario, &mut sink))
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            // Nothing is left to report a failed stderr write to.
+            let _ = writeln!(std::io::stderr(), "{}", format_error(&err));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]
