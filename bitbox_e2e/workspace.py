@@ -289,6 +289,8 @@ class WorkspaceSimulatorProvider:
                 candidates += [self._prebuilt_dir / key / bin_name, self._prebuilt_dir / bin_name]
             if found := next((c for c in candidates if _is_exe(c)), None):
                 return found
+            if twin.edition == "btconly":  # the host simulator build is Multi-only for now
+                raise WorkspaceError("building btconly simulators from source is not supported yet")
             src = ensure_checkout(self._settings, RepoId.FIRMWARE, fw_ref)
             # Every kind builds in src/build-e2e, so builds of one checkout take turns.
             src_key = hashlib.sha256(str(src.resolve()).encode()).hexdigest()[:16]

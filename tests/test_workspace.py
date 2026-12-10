@@ -434,6 +434,27 @@ def test_cached_and_prebuilt_simulators_skip_the_build(tmp_path: Path) -> None:
     assert provider.simulator(release.model_copy(update={"product": "bb03"}), "graphical") == flat
 
 
+def test_btconly_is_never_built_from_source(tmp_path: Path) -> None:
+    log = tmp_path / "build.log"
+    settings = make_settings(tmp_path)
+    firmware_repo(settings, log)
+    provider = WorkspaceSimulatorProvider(settings, base_env=base_env(fake_tools(tmp_path, log)))
+    btconly = TwinConfig(edition="btconly")
+    with pytest.raises(WorkspaceError, match="btconly"):
+        provider.simulator(btconly, "headless")
+    assert log_lines(log) == []
+    assert not [p for p in (settings.cache_dir / "sims").iterdir() if p.is_dir()]
+
+    # A binary built elsewhere (CI artifact, earlier cache) is still used.
+    multi = provider.simulator(TwinConfig(), "headless")
+    built = len(log_lines(log))
+    cached = settings.cache_dir / "sims" / multi.parent.name.replace("-multi-", "-btconly-")
+    cached.mkdir()
+    (cached / "simulator").symlink_to(multi)
+    assert provider.simulator(btconly, "headless") == cached / "simulator"
+    assert len(log_lines(log)) == built
+
+
 def test_build_variables_reach_the_tools_without_touching_this_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
