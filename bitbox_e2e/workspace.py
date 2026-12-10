@@ -228,7 +228,11 @@ def _worktree_key(path: Path) -> str:
         digest.update(_git_bytes(path, "diff", "HEAD", "--binary", *_NOT_BUILD))
         untracked = _git(path, "ls-files", "-z", "--others", "--exclude-standard", *_NOT_BUILD)
         for name in filter(None, untracked.split("\0")):
-            digest.update((path / name).read_bytes())
+            digest.update(name.encode() + b"\0")
+            if (entry := path / name).is_symlink():  # may dangle; hash where it points
+                digest.update(str(entry.readlink()).encode())
+            elif entry.is_file():
+                digest.update(entry.read_bytes())
     else:
         digest.update(str(path.resolve()).encode())
     return f"worktree-{digest.hexdigest()[:16]}"

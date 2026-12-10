@@ -455,6 +455,21 @@ def test_btconly_is_never_built_from_source(tmp_path: Path) -> None:
     assert len(log_lines(log)) == built
 
 
+def test_dangling_untracked_symlinks_key_the_worktree_without_crashing(tmp_path: Path) -> None:
+    log = tmp_path / "build.log"
+    settings = make_settings(tmp_path)
+    firmware_repo(settings, log)
+    (settings.firmware_dir / "dangling").symlink_to("missing.c")
+    (settings.firmware_dir / "to-dir").symlink_to("scripts")
+    provider = WorkspaceSimulatorProvider(settings, base_env=base_env(fake_tools(tmp_path, log)))
+
+    sim = provider.simulator(TwinConfig(), "headless")
+    assert provider.simulator(TwinConfig(), "headless") == sim
+    (settings.firmware_dir / "dangling").unlink()
+    (settings.firmware_dir / "dangling").symlink_to("elsewhere.c")
+    assert provider.simulator(TwinConfig(), "headless") != sim
+
+
 def test_build_variables_reach_the_tools_without_touching_this_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
