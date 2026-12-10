@@ -47,6 +47,29 @@ def _replaced_modfile(app_dir: Path, api_go_dir: Path, work: Path) -> Path:
     return modfile
 
 
+def _link_all_but(src: Path, dst: Path, keep_out: str) -> Path:
+    """Fills `dst` with symlinks to every entry of `src` except `keep_out`; returns where
+    `keep_out` goes inside `dst`."""
+    dst.mkdir()
+    for entry in src.iterdir():
+        if entry.name != keep_out:
+            (dst / entry.name).symlink_to(entry.resolve())
+    return dst / keep_out
+
+
+def _vendored_overlay(app_dir: Path, api_go_dir: Path, stage: Path) -> Path:
+    """A symlink tree of `app_dir` whose vendor/ has `api_go_dir` as bitbox02-api-go. -modfile
+    with -mod=mod ignores vendor/ and downloads modules, which a --network=none run cannot."""
+    shutil.rmtree(stage, ignore_errors=True)
+    parts = ("vendor", "github.com", "BitBoxSwiss", "bitbox02-api-go")
+    src, dst = app_dir, stage
+    for part in parts:
+        dst = _link_all_but(src, dst, part)
+        src = src / part
+    dst.symlink_to(api_go_dir.resolve())
+    return stage
+
+
 def build_servewallet(
     app_dir: Path,
     settings: Settings,
@@ -68,11 +91,17 @@ def build_servewallet(
         if out.exists():
             return out
         tmp = out.with_name(f".servewallet.{os.getpid()}.tmp")
-        argv = ["go", "build"]
-        if api_go_dir is not None:
+        stage = out.parent / f".stage.{os.getpid()}"
+        argv, cwd = ["go", "build"], app_dir
+        if api_go_dir is not None and (app_dir / "vendor").is_dir():
+            argv, cwd = [*argv, "-mod=vendor"], _vendored_overlay(app_dir, api_go_dir, stage)
+        elif api_go_dir is not None:
             argv += ["-mod=mod", f"-modfile={_replaced_modfile(app_dir, api_go_dir, out.parent)}"]
         argv += ["-o", str(tmp), "./cmd/servewallet"]
-        res = subprocess.run(argv, cwd=app_dir, capture_output=True, text=True, check=False)
+        try:
+            res = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
         _ = (out.parent / "build.log").write_text(res.stdout + res.stderr)
         if res.returncode != 0 or not tmp.exists():
             tmp.unlink(missing_ok=True)

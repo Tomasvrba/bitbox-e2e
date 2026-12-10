@@ -84,11 +84,14 @@ def test_anvil_cluster_refuses_busy_ports(tmp_path):
 # --- app: servewallet ------------------------------------------------------------------------
 
 FAKE_GO = """
-import sys
+import os, sys
 from pathlib import Path
 args = sys.argv[1:]
 log = Path(__file__).with_name("go.calls")
 log.write_text((log.read_text() if log.exists() else "") + " ".join(args) + "\\n")
+api = Path("vendor/github.com/BitBoxSwiss/bitbox02-api-go")
+if "-mod=vendor" in args:
+    Path(__file__).with_name("go.seen").write_text(f"{os.getcwd()}\\n{api.resolve()}\\n")
 if args[:2] == ["mod", "edit"]:
     sys.exit(0)
 if Path("FAIL").exists():
@@ -133,6 +136,31 @@ def test_servewallet_builds_once_per_commit_pair(fake_go, tmp_path):
     assert (app / "go.mod").read_text() == "module x\n"  # the checkout stays untouched
     with pytest.raises(ValueError, match="together"):
         build_servewallet(app, settings, app_sha="a" * 40, api_go_sha="b" * 40)
+
+
+def test_servewallet_builds_a_vendored_app_offline_against_a_symlinked_api_go(fake_go, tmp_path):
+    calls, app, settings = fake_go
+    pkg = app / "vendor" / "github.com" / "BitBoxSwiss"
+    (pkg / "bitbox02-api-go").mkdir(parents=True)
+    (pkg / "bitbox02-api-go" / "pinned.go").write_text("")
+    (pkg / "other").mkdir()
+    (app / "vendor" / "modules.txt").write_text("# vendored\n")
+    (app / "cmd").mkdir()
+    api_go = tmp_path / "api-go"
+    api_go.mkdir()
+    before = sorted(p.relative_to(app) for p in app.rglob("*"))
+
+    out = build_servewallet(app, settings, app_sha="d" * 40, api_go_sha="e" * 40, api_go_dir=api_go)
+
+    assert out.read_text() == "binary"
+    (build,) = calls.read_text().splitlines()
+    assert build.startswith("build -mod=vendor -o ") and "-modfile" not in build
+    stage, resolved_api_go = (tmp_path / "bin" / "go.seen").read_text().splitlines()
+    assert Path(stage).parent == out.parent
+    assert resolved_api_go == str(api_go.resolve())
+    assert not Path(stage).exists()  # the overlay is removed after the build
+    assert sorted(p.relative_to(app) for p in app.rglob("*")) == before
+    assert not any(p.is_symlink() for p in app.rglob("*"))
 
 
 def test_servewallet_build_failure_leaves_no_binary(fake_go):
