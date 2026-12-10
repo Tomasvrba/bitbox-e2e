@@ -75,4 +75,11 @@ RUN cargo build --release --locked --manifest-path driver/Cargo.toml \
 
 # Settings.from_env() defaults to a per-user tools dir; in here the tools are system-wide.
 ENV ANVIL=/usr/local/bin/anvil
+
+# The checkout is mounted at /work. Installing the project editable from there gives it its
+# metadata (bitbox_e2e reads its version from it) without baking in a copy of the sources.
 WORKDIR /work
+COPY pyproject.toml uv.lock ./
+RUN mkdir bitbox_e2e && touch bitbox_e2e/__init__.py \
+    && uv sync --frozen --no-cache \
+    && rm -rf /work/bitbox_e2e /work/pyproject.toml /work/uv.lock
