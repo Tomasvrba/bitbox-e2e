@@ -1,5 +1,9 @@
 # BitBox e2e
 
+> **v2 rebuild in progress.** This branch holds the clean-room v2 harness: frozen contracts in
+> `bitbox_e2e/domain/`, twin interfaces in `bitbox_e2e/twin/`, and the scenario driver in `driver/`. The
+> commands below describe v1, preserved on the tag `v1-archive`, and return wave by wave.
+
 End-to-end regression and device-screen diff harness for BitBox repos. It runs a change on the BitBox02 simulator, compares it against the merge-base before the change, and writes an HTML + Markdown report showing regressions and device screen differences (as text and screenshots).
 
 ## What it tests
