@@ -120,7 +120,8 @@ def run_snapshot(
     flow_out.mkdir(parents=True, exist_ok=True)
     if cache is not None and not _content_addressed(plugin, twin):
         cache = None
-    if cache is not None and (cached := cache.load(plugin.flow_id, twin)) is not None:
+    cached = None if cache is None else cache.load(plugin.flow_id, twin, dest_dir=flow_out)
+    if cached is not None:
         write_run_record(flow_out / "run.json", cached)
         return cached
     try:
@@ -129,5 +130,5 @@ def run_snapshot(
         record = FlowErrored(flow=plugin.flow_id, twin=twin, error=f"{type(exc).__name__}: {exc}")
     write_run_record(flow_out / "run.json", record)
     if cache is not None and isinstance(record, FlowCompleted):
-        cache.store(record)
+        cache.store(record, source_dir=flow_out)
     return record

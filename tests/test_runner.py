@@ -278,10 +278,57 @@ def test_cache_round_trip_and_bundle_format_invalidation(tmp_path: Path) -> None
 def test_corrupt_cache_entries_are_misses(tmp_path: Path, content: bytes) -> None:
     cache = ContentCache(tmp_path)
     twin = TwinConfig()
-    path = cache.path_for(FlowId.WC, twin)
+    path = cache.path_for(FlowId.WC, twin) / "run.json"
     path.parent.mkdir(parents=True)
     path.write_bytes(content)
     assert cache.load(FlowId.WC, twin) is None
+    path.unlink()
+    path.mkdir()
+    assert cache.load(FlowId.WC, twin) is None
+
+
+def with_evidence(
+    record: FlowCompleted, frames: tuple[str, ...], shots: tuple[str, ...]
+) -> FlowCompleted:
+    step = record.steps[0].model_copy(update={"device_frames": frames, "app_shots": shots})
+    return record.model_copy(update={"steps": (step,)})
+
+
+def write_files(root: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(f"\x89PNG {name}".encode())
+
+
+def test_store_needs_every_evidence_file(tmp_path: Path) -> None:
+    cache = ContentCache(tmp_path / "cache")
+    record = with_evidence(completed(), ("frames/1.png",), ("shots/1.png",))
+    with pytest.raises(ValueError, match="source_dir"):
+        cache.store(record)
+    write_files(tmp_path / "src", ("frames/1.png",))
+    with pytest.raises(FileNotFoundError, match=r"shots/1\.png"):
+        cache.store(record, source_dir=tmp_path / "src")
+    assert cache.load(FlowId.DEVICE, TwinConfig()) is None
+    assert [p.name for p in (tmp_path / "cache" / "device").iterdir()] == [
+        f"{cache.key(FlowId.DEVICE, TwinConfig())}.lock"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("frames", "shots"), [(("../escape.png",), ()), ((), ("/abs.png",)), (("a/../../b.png",), ())]
+)
+def test_evidence_paths_outside_the_flow_dir_are_rejected(
+    tmp_path: Path, frames: tuple[str, ...], shots: tuple[str, ...]
+) -> None:
+    cache = ContentCache(tmp_path / "cache")
+    record = with_evidence(completed(), frames, shots)
+    with pytest.raises(ValueError, match="escapes"):
+        cache.store(record, source_dir=tmp_path)
+    # An entry tampered with after the fact is a miss, and nothing is copied out.
+    write_run_record(cache.path_for(FlowId.DEVICE, TwinConfig()) / "run.json", record)
+    (tmp_path / "escape.png").write_bytes(b"outside")
+    assert cache.load(FlowId.DEVICE, TwinConfig(), dest_dir=tmp_path / "out" / "x") is None
+    assert not (tmp_path / "out").exists()
 
 
 def test_cache_from_settings(tmp_path: Path) -> None:
@@ -486,6 +533,42 @@ def test_run_snapshot_reuses_a_cached_completed_run(tmp_path: Path) -> None:
     assert (tmp_path / "two" / "app" / "run.json").read_bytes() == (
         tmp_path / "one" / "app" / "run.json"
     ).read_bytes()
+
+
+FRAMES = ("frames/s1-0.png", "frames/s1-1.png")
+SHOTS = ("shots/s1.png",)
+
+
+def plugin_with_evidence() -> FakePlugin:
+    def run(twin: TwinConfig, out: Path) -> RunRecord:
+        write_files(out, FRAMES + SHOTS)
+        return with_evidence(completed(FlowId.APP, twin), FRAMES, SHOTS)
+
+    return FakePlugin(FlowId.APP, PROFILES[FlowId.APP], result=run)
+
+
+def test_a_cache_hit_restores_the_evidence_files(tmp_path: Path) -> None:
+    cache = ContentCache(tmp_path / "cache")
+    record = run_snapshot(plugin_with_evidence(), PINNED, tmp_path / "one", cache=cache)
+
+    again = FakePlugin(FlowId.APP, PROFILES[FlowId.APP], result=AssertionError("must not run"))
+    assert run_snapshot(again, PINNED, tmp_path / "two", cache=cache) == record
+    assert again.calls == []
+    one, two = tmp_path / "one" / "app", tmp_path / "two" / "app"
+    for name in ("run.json", *FRAMES, *SHOTS):
+        assert (two / name).read_bytes() == (one / name).read_bytes()
+
+
+def test_a_cache_entry_missing_evidence_is_a_miss(tmp_path: Path) -> None:
+    cache = ContentCache(tmp_path / "cache")
+    run_snapshot(plugin_with_evidence(), PINNED, tmp_path / "one", cache=cache)
+    (cache.path_for(FlowId.APP, PINNED) / SHOTS[0]).unlink()
+    assert cache.load(FlowId.APP, PINNED) is None
+
+    rerun = plugin_with_evidence()
+    run_snapshot(rerun, PINNED, tmp_path / "two", cache=cache)
+    assert rerun.calls == [(os.getpid(), tmp_path / "two" / "app")]
+    assert (cache.path_for(FlowId.APP, PINNED) / SHOTS[0]).is_file()
 
 
 @pytest.mark.parametrize(
