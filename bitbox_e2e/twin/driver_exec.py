@@ -5,11 +5,13 @@ checkout patches the pinned git dependency with `--config patch...` instead of e
 Cargo.toml; that rewrites Cargo.lock, so those builds run from a staged copy of the sources.
 """
 
+import contextlib
 import hashlib
 import shutil
 import subprocess
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
@@ -29,6 +31,7 @@ from bitbox_e2e.twin._proc import atomic_install, env_argv, file_lock, stop_proc
 __all__ = [
     "API_RS_GIT",
     "DRIVER_NAME",
+    "DriverRunOptions",
     "DriverRunResult",
     "cargo_build_argv",
     "ensure_driver_binary",
@@ -50,6 +53,15 @@ class DriverRunResult(StrictModel):
     def ok(self) -> bool:
         done = [e for e in self.events if isinstance(e, DoneEvent)]
         return self.returncode == 0 and not self.timed_out and bool(done) and done[-1].ok
+
+
+@dataclass(frozen=True)
+class DriverRunOptions:
+    # A bitbox-api-rs checkout to link instead of the pinned one.
+    api_rs_dir: Path | None = None
+    # Called before each step; the driver waits for it to return (E2E_HANDSHAKE=1).
+    on_step_start: Callable[[str], None] | None = None
+    timeout_s: float = 120.0
 
 
 def _sources_hash(src: Path) -> str:
@@ -142,28 +154,29 @@ def _collect(
         events.append(event)
         if on_step_start is not None and isinstance(event, StepStartEvent):
             on_step_start(event.step)
-            _ = stdin.write("go\n")
-            stdin.flush()
+            # A driver that died mid-handshake still gets its events and returncode reported.
+            with contextlib.suppress(BrokenPipeError):
+                _ = stdin.write("go\n")
+                stdin.flush()
     return events, unparsed
 
 
-def run_driver(  # noqa: PLR0913 - every argument is a distinct input of one driver run
+def run_driver(
     settings: Settings,
     scenario: DriverScenario | Path,
     sim_port: int,
     *,
-    api_rs_dir: Path | None = None,
     out_dir: Path,
-    on_step_start: Callable[[str], None] | None = None,
-    timeout_s: float = 120.0,
+    options: DriverRunOptions | None = None,
 ) -> DriverRunResult:
-    """Runs `scenario` against the simulator on `sim_port`. With `on_step_start`, the driver
-    waits before each step (E2E_HANDSHAKE=1) until the callback returned, so the caller can
-    finish recording the previous step first. Writes driver.jsonl and driver.stderr.log."""
+    """Runs `scenario` against the simulator on `sim_port`. With `options.on_step_start`, the
+    driver waits before each step until the callback returned, so the caller can finish
+    recording the previous step first. Writes driver.jsonl and driver.stderr.log."""
+    opts = options or DriverRunOptions()
     out_dir.mkdir(parents=True, exist_ok=True)
-    binary = ensure_driver_binary(settings, api_rs_dir=api_rs_dir)
+    binary = ensure_driver_binary(settings, api_rs_dir=opts.api_rs_dir)
     argv = [str(binary), str(_scenario_path(scenario, out_dir)), f"127.0.0.1:{sim_port}"]
-    handshake = {"E2E_HANDSHAKE": "1"} if on_step_start is not None else None
+    handshake = {"E2E_HANDSHAKE": "1"} if opts.on_step_start is not None else None
     timed_out = threading.Event()
     with (out_dir / "driver.stderr.log").open("w") as stderr:
         proc = subprocess.Popen(
@@ -178,10 +191,10 @@ def run_driver(  # noqa: PLR0913 - every argument is a distinct input of one dri
             timed_out.set()
             proc.kill()
 
-        watchdog = threading.Timer(timeout_s, kill)
+        watchdog = threading.Timer(opts.timeout_s, kill)
         watchdog.start()
         try:
-            events, unparsed = _collect(proc, on_step_start)
+            events, unparsed = _collect(proc, opts.on_step_start)
             returncode = proc.wait()
         finally:
             watchdog.cancel()

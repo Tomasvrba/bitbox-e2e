@@ -9,7 +9,12 @@ from bitbox_e2e.twin.browser import (
     capture_url,
 )
 from bitbox_e2e.twin.device import SimulatorDevice
-from bitbox_e2e.twin.driver_exec import DriverRunResult, ensure_driver_binary, run_driver
+from bitbox_e2e.twin.driver_exec import (
+    DriverRunOptions,
+    DriverRunResult,
+    ensure_driver_binary,
+    run_driver,
+)
 from bitbox_e2e.twin.env import ManagedTwinEnv, TwinEnvOptions, TwinFactories
 from bitbox_e2e.twin.etherscan import (
     AsyncEtherscanResponder,
@@ -53,6 +58,7 @@ __all__ = [
     "BrowserTwin",
     "DeviceRecorder",
     "DeviceTwin",
+    "DriverRunOptions",
     "DriverRunResult",
     "EgressPolicy",
     "EtherscanCheck",

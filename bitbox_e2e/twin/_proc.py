@@ -79,8 +79,10 @@ def stop_process(proc: "subprocess.Popen[bytes] | subprocess.Popen[str] | None")
     end_process(proc)
     streams: Iterable[IO[bytes] | IO[str] | None] = (proc.stdin, proc.stdout, proc.stderr)
     for stream in streams:
+        # Closing stdin flushes what a dead child never read; the fd is closed regardless.
         if stream is not None:
-            stream.close()
+            with contextlib.suppress(BrokenPipeError):
+                stream.close()
 
 
 def env_argv(

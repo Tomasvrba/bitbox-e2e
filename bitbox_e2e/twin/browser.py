@@ -5,8 +5,8 @@ the same browser. Traffic goes through the gateway's SOCKS proxy when there is o
 """
 
 import contextlib
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -181,24 +181,17 @@ class PlaywrightBrowserTwin:
 def capture_url(url: str, path: Path, *, browsers_path: Path | None = None) -> Path:
     """A screenshot of `url` from a short-lived headless Chromium. Runs on its own thread, so it
     works next to a Playwright session already open on this one."""
-    errors: list[BaseException] = []
 
-    def shoot() -> None:
-        try:
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(executable_path=resolve_chromium(browsers_path))
-                try:
-                    page = browser.new_page()
-                    _ = page.goto(url)
-                    _ = page.screenshot(path=path)
-                finally:
-                    browser.close()
-        except Exception as e:  # noqa: BLE001 - re-raised on the caller's thread below
-            errors.append(e)
+    def shoot() -> Path:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=resolve_chromium(browsers_path))
+            try:
+                page = browser.new_page()
+                _ = page.goto(url)
+                _ = page.screenshot(path=path)
+            finally:
+                browser.close()
+        return path
 
-    thread = threading.Thread(target=shoot)
-    thread.start()
-    thread.join()
-    if errors:
-        raise errors[0]
-    return path
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(shoot).result()

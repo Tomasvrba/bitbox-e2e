@@ -430,8 +430,9 @@ def test_run_driver_parses_typed_events_and_releases_each_step(tmp_path):
     released: list[str] = []
     scenario = tmp_path / "scenario.json"
     scenario.write_text('{"steps": []}')
+    opts = driver_exec.DriverRunOptions(on_step_start=released.append)
     res = driver_exec.run_driver(
-        Settings.from_env(), scenario, 4242, out_dir=tmp_path / "out", on_step_start=released.append
+        Settings.from_env(), scenario, 4242, out_dir=tmp_path / "out", options=opts
     )
     assert released == ["pairing", "addr"]
     assert res.ok
@@ -450,11 +451,42 @@ def test_run_driver_times_out(tmp_path, monkeypatch):
     monkeypatch.setattr(driver_exec, "ensure_driver_binary", lambda *_a, **_k: sleepy)
     t0 = time.monotonic()
     res = driver_exec.run_driver(
-        Settings.from_env(), DriverScenario(steps=()), 1, out_dir=tmp_path / "out", timeout_s=0.5
+        Settings.from_env(),
+        DriverScenario(steps=()),
+        1,
+        out_dir=tmp_path / "out",
+        options=driver_exec.DriverRunOptions(timeout_s=0.5),
     )
     assert time.monotonic() - t0 < 10
     assert res.timed_out and not res.ok
     assert (tmp_path / "out" / "scenario.json").read_text().startswith("{")
+
+
+CRASHING_DRIVER = """
+import json, os, sys
+print(json.dumps({"event": "step-start", "step": "pairing"}), flush=True)
+os.close(0)
+sys.exit(3)
+"""
+
+
+def test_run_driver_reports_a_driver_that_dies_mid_handshake(tmp_path, monkeypatch):
+    crashing = script(tmp_path / "crashing", CRASHING_DRIVER)
+    monkeypatch.setattr(driver_exec, "ensure_driver_binary", lambda *_a, **_k: crashing)
+
+    def wait_for_exit(_step: str) -> None:
+        time.sleep(0.3)  # the driver has closed stdin and exited by the time we answer
+
+    res = driver_exec.run_driver(
+        Settings.from_env(),
+        DriverScenario(steps=()),
+        1,
+        out_dir=tmp_path / "out",
+        options=driver_exec.DriverRunOptions(on_step_start=wait_for_exit),
+    )
+    assert res.returncode == 3 and not res.ok
+    assert [type(e) for e in res.events] == [StepStartEvent]
+    assert (tmp_path / "out" / "driver.jsonl").read_text().count("\n") == 1
 
 
 def test_cargo_patch_points_bitbox_api_at_the_checkout(tmp_path):
