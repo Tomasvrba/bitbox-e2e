@@ -5,7 +5,15 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
-from bitbox_e2e.domain.models import FlowId, RefSpec, RepoId, Screen, StrictModel, TwinConfig
+from bitbox_e2e.domain.models import (
+    FlowId,
+    RefSpec,
+    RepoId,
+    Screen,
+    StepObservation,
+    StrictModel,
+    TwinConfig,
+)
 
 # "lcd": a device frame, scaled without smoothing. "photo": an app or browser screenshot.
 ImageStyle = Literal["lcd", "photo"]
@@ -17,6 +25,8 @@ class FrameReplaced(StrictModel):
     before: str
     after: str
     style: ImageStyle = "lcd"
+    # The after image with changed pixels highlighted.
+    marked: str | None = None
 
 
 class FrameAdded(StrictModel):
@@ -137,6 +147,8 @@ class FlowDiff(StrictModel):
     flow: FlowId
     verdict: Verdict
     cases: tuple[CaseOutcome, ...] = ()
+    # Head's screens for a flow that passed unchanged, so the report still shows what was checked.
+    proof_rows: tuple[VisualRow, ...] = ()
     error: str | None = None
 
 
@@ -151,8 +163,12 @@ class MatrixEntry(StrictModel):
     release: str
     twin: TwinConfig
     verdict: Verdict
+    steps: tuple[StepObservation, ...] = ()
+    # Set when the flow could not run at all on this release.
+    error: str | None = None
 
 
 class MatrixReport(StrictModel):
     mode: ReleaseMatrix
+    verdict: Verdict
     entries: tuple[MatrixEntry, ...]

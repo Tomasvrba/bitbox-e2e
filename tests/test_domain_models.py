@@ -40,13 +40,17 @@ from bitbox_e2e.domain.diff_models import (
     CaseOutcome,
     CaseRegressed,
     CaseUnchanged,
+    FlowDiff,
     FrameAdded,
     FrameRemoved,
     FrameReplaced,
+    MatrixEntry,
+    MatrixReport,
     PrDiff,
     ReleaseMatrix,
     ReportMode,
     ScreenPair,
+    Verdict,
     VisualRow,
 )
 from bitbox_e2e.domain.driver_schema import (
@@ -139,8 +143,11 @@ def test_models_are_frozen_and_closed() -> None:
 
 def test_ref_specs_round_trip() -> None:
     adapter = TypeAdapter[RefSpec](RefSpec)
-    for ref in (CommitRef(sha=SHA), WorktreeRef(path=Path("/src/fw")), ReleaseRef(version="v9")):
+    fork = CommitRef(sha=SHA, remote="https://github.com/someone/bitbox02-firmware.git")
+    refs = (CommitRef(sha=SHA), fork, WorktreeRef(path=Path("/src/fw")), ReleaseRef(version="v9"))
+    for ref in refs:
         assert type(round_trip(adapter, ref)) is type(ref)
+    assert CommitRef(sha=SHA).remote is None
     assert adapter.validate_python({"kind": "release", "version": "v9.24.0"}) == ReleaseRef(
         version="v9.24.0"
     )
@@ -152,6 +159,7 @@ def test_run_records_round_trip() -> None:
         StepPassed(result={"signature": "00"}),
         StepRejected(reason="aborted on device"),
         StepFailed(error="timeout"),
+        StepFailed(error="driver crashed", diagnostic="Traceback\n  line 1\nError: boom"),
     ]
     steps = tuple(
         StepObservation(id=f"s{i}", label="Sign", outcome=o, screens=(SCREEN,))
@@ -167,7 +175,7 @@ def test_run_records_round_trip() -> None:
 
 def test_diff_models_round_trip() -> None:
     rows: list[VisualRow] = [
-        FrameReplaced(step="sign", before="a.png", after="b.png"),
+        FrameReplaced(step="sign", before="a.png", after="b.png", marked="a-b.png"),
         FrameAdded(step="sign", after="c.png", style="photo"),
         FrameRemoved(step="sign", before="d.png"),
     ]
@@ -192,6 +200,29 @@ def test_diff_models_round_trip() -> None:
     ):
         for value in values:
             assert type(round_trip(adapter, value)) is type(value)
+    assert FrameReplaced(step="s", before="a", after="b").marked is None
+    flow = FlowDiff(flow=FlowId.WC, verdict=Verdict.PASS, proof_rows=(rows[1],))
+    assert round_trip(TypeAdapter[FlowDiff](FlowDiff), flow).proof_rows == (rows[1],)
+
+
+def test_matrix_report_round_trips() -> None:
+    step = StepObservation(id="s", label="Sign", outcome=StepPassed())
+    entries = (
+        MatrixEntry(
+            flow=FlowId.RABBY, release="v9.24.0", twin=TwinConfig(), verdict=Verdict.PASS,
+            steps=(step,),
+        ),
+        MatrixEntry(
+            flow=FlowId.RABBY, release="v9.23.0", twin=TwinConfig(), verdict=Verdict.ERROR,
+            error="simulator did not boot",
+        ),
+    )  # fmt: skip
+    report = MatrixReport(
+        mode=ReleaseMatrix(releases=("v9.23.0", "v9.24.0")), verdict=Verdict.ERROR, entries=entries
+    )
+    assert round_trip(TypeAdapter[MatrixReport](MatrixReport), report) == report
+    with pytest.raises(ValidationError, match="verdict"):
+        MatrixReport.model_validate({"mode": {"releases": []}, "entries": []})
 
 
 def test_driver_scenario_round_trips_with_rust_shapes() -> None:
@@ -251,7 +282,9 @@ class _Api:
 
     def run_suite(self, repo_dir: Path, simulator_bin: Path, out: Path, /) -> ApiSuiteResult:
         assert repo_dir != simulator_bin
-        return ApiSuiteResult(suite=self.suite, passed=1, failed=0, log=out / "log.txt")
+        return ApiSuiteResult(
+            suite=self.suite, passed=("test_eth_address",), skipped=1, log=out / "log.txt"
+        )
 
 
 class _Device:
@@ -278,6 +311,7 @@ class _Evm:
 class _Gateway:
     socks_port = 8660
     network: NetworkMode = "offline"
+    ca_bundle = Path("ca.pem")
 
     def requests_log(self) -> Path:
         return Path("requests.jsonl")
@@ -302,13 +336,14 @@ class _Env:
 class _Isolation:
     available = True
 
-    def wrap(self, argv: Sequence[str], /) -> tuple[str, ...]:
-        return ("isolated.sh", *argv)
+    def wrap(self, argv: Sequence[str], network: NetworkMode, /) -> tuple[str, ...]:
+        return ("isolated.sh", f"--network={network}", *argv)
 
 
 class _Simulators:
-    def simulator(self, firmware: RefSpec, kind: SimulatorKind, /) -> Path:
-        return Path(f"/sims/{firmware.kind}/{kind}")
+    def simulator(self, twin: TwinConfig, kind: SimulatorKind, /) -> Path:
+        firmware = twin.refs.get(RepoId.FIRMWARE, ReleaseRef(version="latest"))
+        return Path(f"/sims/{twin.product}-{twin.edition}/{firmware.kind}/{kind}")
 
 
 CONFORMANCE: list[tuple[type, object]] = [
@@ -342,4 +377,16 @@ def test_doubles_produce_valid_contract_values(tmp_path: Path) -> None:
     record = _Flow().run(TwinConfig(), tmp_path)
     assert isinstance(record, FlowErrored)
     assert _Api().run_suite(tmp_path / "repo", tmp_path / "sim", tmp_path).log.parent == tmp_path
-    assert _Simulators().simulator(ReleaseRef(version="v9"), "graphical").name == "graphical"
+    twin = TwinConfig(product="bb02", edition="btconly", refs={RepoId.FIRMWARE: CommitRef(sha=SHA)})
+    assert _Simulators().simulator(twin, "graphical") == Path("/sims/bb02-btconly/commit/graphical")
+    assert _Isolation().wrap(["anvil"], "tor") == ("isolated.sh", "--network=tor", "anvil")
+
+
+def test_api_suite_results_name_their_tests() -> None:
+    result = ApiSuiteResult(
+        suite=ApiSuite.API_GO, passed=("TestA",), failed=("TestB", "TestC"), log=Path("go.log")
+    )
+    assert round_trip(TypeAdapter[ApiSuiteResult](ApiSuiteResult), result).failed[1] == "TestC"
+    assert ApiSuiteResult(suite=ApiSuite.API_GO, log=Path("x")).passed == ()
+    with pytest.raises(ValidationError):
+        ApiSuiteResult(suite=ApiSuite.API_GO, skipped=-1, log=Path("x"))

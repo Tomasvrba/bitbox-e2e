@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, Protocol
 
-from bitbox_e2e.domain import NetworkMode, RefSpec, Screen, TwinConfig
+from bitbox_e2e.domain import NetworkMode, Screen, TwinConfig
 
 # headless: fast, text screens only. graphical: also renders LCD frames.
 SimulatorKind = Literal["headless", "graphical"]
@@ -51,6 +51,11 @@ class GatewayProxy(Protocol):
 
     @property
     def network(self) -> NetworkMode: ...
+
+    # CA bundle the wallet must trust for hosts the proxy answers itself; BitBoxApp gets it as
+    # SSL_CERT_FILE.
+    @property
+    def ca_bundle(self) -> Path: ...
 
     # Every request the wallet made, for checking what left the twin.
     def requests_log(self) -> Path: ...
@@ -107,12 +112,12 @@ class IsolationBackend(Protocol):
     @property
     def available(self) -> bool: ...
 
-    # The command line rewritten to run inside the isolation.
-    def wrap(self, _argv: Sequence[str], /) -> tuple[str, ...]: ...
+    # The command line rewritten to run inside the isolation, with that network mode.
+    def wrap(self, _argv: Sequence[str], _network: NetworkMode, /) -> tuple[str, ...]: ...
 
 
 class SimulatorProvider(Protocol):
-    """Builds or fetches simulators for a firmware ref."""
+    """Builds or fetches simulators for a twin's product, edition and firmware ref."""
 
-    # Path to the simulator binary of that kind for the firmware ref.
-    def simulator(self, _firmware: RefSpec, _kind: SimulatorKind, /) -> Path: ...
+    # Path to the simulator binary of that kind for the twin's RepoId.FIRMWARE ref.
+    def simulator(self, _twin: TwinConfig, _kind: SimulatorKind, /) -> Path: ...

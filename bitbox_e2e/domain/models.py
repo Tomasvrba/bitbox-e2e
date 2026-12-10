@@ -56,6 +56,8 @@ BridgeMode = Literal["fake", "real"]
 class CommitRef(StrictModel):
     kind: Literal["commit"] = "commit"
     sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    # Where to fetch the commit from when the local clone lacks it, e.g. a fork PR's clone URL.
+    remote: str | None = None
 
 
 class WorktreeRef(StrictModel):
@@ -112,6 +114,8 @@ class StepRejected(StrictModel):
 class StepFailed(StrictModel):
     kind: Literal["failed"] = "failed"
     error: str
+    # Multi-line detail for the report (log excerpt, traceback); `error` stays one line.
+    diagnostic: str | None = None
 
 
 StepOutcome = Annotated[StepPassed | StepRejected | StepFailed, Field(discriminator="kind")]

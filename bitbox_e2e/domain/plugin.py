@@ -17,8 +17,10 @@ from bitbox_e2e.domain.models import (
 
 class ApiSuiteResult(StrictModel):
     suite: ApiSuite
-    passed: int = Field(ge=0)
-    failed: int = Field(ge=0)
+    # Test names, so a diff can tell tests that newly fail from ones that already failed on base.
+    passed: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    skipped: int = Field(default=0, ge=0)
     log: Path
     # Set when the suite could not run at all, as opposed to tests failing.
     error: str | None = None
