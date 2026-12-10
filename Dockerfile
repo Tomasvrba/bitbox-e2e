@@ -15,7 +15,7 @@ ARG BITCOIN_VERSION=28.1
 ARG BITCOIN_SHA256=07f77afd326639145b9ba9562912b2ad2ccec47b8a305bd075b4f4cb127b7ed7
 ENV DEBIAN_FRONTEND=noninteractive \
     RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo CARGO_TARGET_DIR=/opt/cargo-target \
-    PATH=/usr/local/cargo/bin:/usr/local/go/bin:$PATH \
+    PATH=/opt/venv/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH \
     LIBCLANG_PATH=/usr/lib/llvm-22/lib \
     UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \

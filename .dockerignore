@@ -1,0 +1,11 @@
+.git/
+.venv/
+driver/target/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+**/node_modules/
+*.pyc
+**/*.pyc
