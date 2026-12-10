@@ -1,0 +1,177 @@
+{#- One page for both views. Every value from a report is untrusted: rely on autoescape, never `|safe`
+    (except the CSS file shipped next to this template), and show images only through `src`. -#}
+{% set words = {"fail": "Regressions found", "error": "Harness error", "warn": "Screens changed", "pass": "All clear"} %}
+{% macro img(rel, style, cls="") %}
+{% set url = src(rel) %}
+{% if url %}
+<a href="{{ url }}" target="_blank" rel="noopener"><img src="{{ url }}" class="{{ style }} {{ cls }}" alt="{{ rel }}" loading="lazy"></a>
+{% else %}
+<div class="absent">image unavailable</div>
+{% endif %}
+{% endmacro %}
+{% macro screen(s, side) %}
+{% if s is none %}
+<div class="absent">no screen</div>
+{% else %}
+<div class="screen {{ side }}">
+  <div class="kind">{{ s.kind }} <span class="k">· {{ s.step }}</span></div>
+  {% for key, value in s.fields.items() %}
+  <div><span class="k">{{ key }}:</span> {{ value }}</div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endmacro %}
+{% macro screens(pairs) %}
+{% if pairs %}
+<div class="pairs">
+  <div class="h">Base</div><div class="h">Head</div>
+  {% for p in pairs %}{{ screen(p.before, "before") }}{{ screen(p.after, "after") }}{% endfor %}
+</div>
+{% endif %}
+{% endmacro %}
+{% macro visual_rows(rows) %}
+{% for r in rows %}
+<div class="cmp">
+  <div class="label">{{ r.step }} · {{ r.kind }}</div>
+  <div class="h">Base</div><div class="h">Head</div><div class="h">{{ "Changed pixels" if r.kind == "replaced" else "" }}</div>
+  {% if r.kind == "replaced" %}
+  <div>{{ img(r.before, r.style) }}</div><div>{{ img(r.after, r.style) }}</div>
+  <div>{% if r.marked %}{{ img(r.marked, r.style, "marked") }}{% else %}<div class="absent">no pixel diff</div>{% endif %}</div>
+  {% elif r.kind == "added" %}
+  <div class="absent">not on base</div><div>{{ img(r.after, r.style, "after-new") }}</div><div></div>
+  {% else %}
+  <div>{{ img(r.before, r.style) }}</div><div class="absent">not on head</div><div></div>
+  {% endif %}
+</div>
+{% endfor %}
+{% endmacro %}
+{% macro case_card(c) %}
+{% if c.kind == "frame-only" %}
+<details class="card frame-only">
+  <summary><span class="pill muted">{{ kinds[c.kind] }}</span> {{ c.case_id }} <span class="muted">same screen text, different pixels</span></summary>
+  {{ visual_rows(c.rows) }}
+</details>
+{% else %}
+<article class="card {{ c.kind }}">
+  <div class="card-head"><span class="pill {{ {"regressed": "fail", "changed": "warn", "fixed": "pass"}.get(c.kind, "muted") }}">{{ kinds[c.kind] }}</span><h3>{{ c.case_id }}</h3></div>
+  {% if c.kind == "regressed" %}
+  <p class="card-detail">Passed on base, fails on head: <code>{{ c.error }}</code></p>
+  {{ screens(c.screens) }}{{ visual_rows(c.rows) }}
+  {% elif c.kind == "changed" %}
+  <p class="card-detail">Passes on both sides, but what the device shows changed.</p>
+  {{ screens(c.screens) }}{{ visual_rows(c.rows) }}
+  {% elif c.kind == "fixed" %}
+  <p class="card-detail">Failed on base, passes on head.</p>
+  {% elif c.kind == "new" %}
+  <p class="card-detail">Only head has this step, so there is nothing to compare against.</p>
+  {% elif c.kind == "known-failure" %}
+  <p class="card-detail">Fails on both sides, so this change did not cause it.</p>
+  <details><summary>Error on head</summary><pre>{{ c.error }}</pre></details>
+  {% endif %}
+</article>
+{% endif %}
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BitBox E2E {{ "release matrix" if view == "matrix" else "diff" }}: {{ report.verdict.value }}</title>
+<style>{{ css | safe }}</style>
+</head>
+<body>
+<main>
+<header>
+  <div class="eyebrow">BitBox E2E · {{ "Release matrix" if view == "matrix" else "Change under test" }}</div>
+  <h1>{{ "Release matrix QC" if view == "matrix" else "Before and after this change" }}</h1>
+  <div class="sides-bar">
+  {% if report.mode.mode == "pr" %}
+    <span class="side-chip">repo <b>{{ report.mode.repo.value }}</b></span>
+    <span class="side-chip">base <b>{{ ref_label(report.mode.base) }}</b></span><span class="arrow">→</span>
+    <span class="side-chip">head <b>{{ ref_label(report.mode.head) }}</b></span>
+  {% else %}
+    {% for release in report.mode.releases %}<span class="side-chip">release <b>{{ release }}</b></span>{% endfor %}
+  {% endif %}
+  </div>
+</header>
+<section class="hero {{ report.verdict.value }}">
+  <div class="big">{{ words[report.verdict.value] }}</div>
+  <div class="sub">{{ headline }}</div>
+</section>
+{% if view == "diff" %}
+<nav class="scorecard">
+  {% for f in report.flows %}
+  <a class="flow-tile {{ f.verdict.value }}" href="#flow-{{ f.flow.value }}">
+    <div class="flow-tile-head"><span class="flow-tile-name">{{ f.flow.value }}</span><span class="pill {{ f.verdict.value }}">{{ f.verdict.value }}</span></div>
+    <div class="flow-tile-sub">{{ flow_summary(f) }}</div>
+  </a>
+  {% endfor %}
+</nav>
+{% for f in report.flows %}
+<section id="flow-{{ f.flow.value }}">
+  <h2>{{ f.flow.value }} <span class="pill {{ f.verdict.value }}">{{ f.verdict.value }}</span></h2>
+  {% if f.error %}<div class="flow-error"><b>The harness failed, so this flow says nothing about the change.</b><pre>{{ f.error }}</pre></div>{% endif %}
+  {% for kind in ["regressed", "changed", "frame-only", "fixed", "new", "known-failure"] %}
+  {% for c in f.cases if c.kind == kind %}{{ case_card(c) }}{% endfor %}
+  {% endfor %}
+  {% set same = f.cases | selectattr("kind", "equalto", "unchanged") | map(attribute="case_id") | list %}
+  {% if same %}<details><summary>{{ same | length }} unchanged</summary><p class="muted">{{ same | join(", ") }}</p></details>{% endif %}
+  {% if f.proof_rows %}
+  <details class="proof"{% if f.verdict.value == "pass" %} open{% endif %}>
+    <summary>What head showed ({{ f.proof_rows | length }} images)</summary>
+    <div class="filmstrip">
+      {% for r in f.proof_rows %}<figure>{{ img(r.after, r.style) }}<figcaption>{{ r.step }}</figcaption></figure>{% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</section>
+{% endfor %}
+{% else %}
+<table class="matrix">
+  <thead><tr><th>Flow</th><th>Release</th><th>Twin</th><th>Verdict</th><th>Steps passed</th></tr></thead>
+  <tbody>
+  {% for e in report.entries %}
+  {% set steps = scenario(e.steps) %}
+  <tr>
+    <td><a href="#entry-{{ loop.index }}">{{ e.flow.value }}</a></td><td>{{ e.release }}</td>
+    <td>{{ e.twin.product }} · {{ e.twin.edition }} · {{ e.twin.network }} · {{ e.twin.bridge }} bridge</td>
+    <td><span class="pill {{ e.verdict.value }}">{{ e.verdict.value }}</span></td>
+    <td class="num">{{ tally(steps) }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% for e in report.entries %}
+{% set steps = scenario(e.steps) %}
+<details class="card" id="entry-{{ loop.index }}"{% if e.verdict.value != "pass" %} open{% endif %}>
+  <summary><span class="pill {{ e.verdict.value }}">{{ e.verdict.value }}</span> {{ e.flow.value }} on {{ e.release }}</summary>
+  {% if e.error %}<div class="flow-error"><b>The flow could not run on this release.</b><pre>{{ e.error }}</pre></div>{% endif %}
+  {% if steps %}
+  <table>
+    <thead><tr><th>Step</th><th>Expect</th><th>Outcome</th><th>Detail</th></tr></thead>
+    <tbody>
+    {% for s in steps %}
+    <tr{% if not step_ok(s) %} class="step-bad"{% endif %}>
+      <td><b>{{ s.id }}</b><br><span class="muted">{{ s.label }}</span></td><td>{{ s.expect }}</td><td>{{ s.outcome.kind }}</td>
+      <td>
+        {% if s.outcome.kind == "rejected" %}{{ s.outcome.reason }}{% elif s.outcome.kind == "failed" %}<code>{{ s.outcome.error }}</code>
+        {% if s.outcome.diagnostic %}<details><summary>Diagnostic</summary><pre>{{ s.outcome.diagnostic }}</pre></details>{% endif %}
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <div class="filmstrip">
+    {% for s in steps %}
+    {% for rel in s.device_frames %}<figure>{{ img(rel, "lcd") }}<figcaption>{{ s.id }}</figcaption></figure>{% endfor %}
+    {% for rel in s.app_shots %}<figure>{{ img(rel, "photo") }}<figcaption>{{ s.id }}</figcaption></figure>{% endfor %}
+    {% endfor %}
+  </div>
+  {% endif %}
+</details>
+{% endfor %}
+{% endif %}
+</main>
+</body>
+</html>
