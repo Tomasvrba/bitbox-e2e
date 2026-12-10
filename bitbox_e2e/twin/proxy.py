@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from mitmproxy import ctx, http
 from mitmproxy.addonmanager import Loader
-from pydantic import Discriminator, Field, Tag, TypeAdapter
+from pydantic import Discriminator, Field, Tag, TypeAdapter, field_validator
 
 from bitbox_e2e.domain import SOCKS_PORT, StrictModel
 from bitbox_e2e.domain.driver_schema import JsonValue
@@ -167,6 +167,14 @@ class EgressPolicy(StrictModel):
     # Tor's HTTP CONNECT tunnel (HTTPTunnelPort) as "host:port": mitmproxy chains HTTP proxies only.
     tor_upstream: str | None = None
 
+    @field_validator("tor_upstream")
+    @classmethod
+    def _host_port(cls, value: str | None) -> str | None:
+        host, _, port = (value or "").rpartition(":")
+        if value is not None and not (host and port.isdigit() and 1 <= int(port) <= 65535):
+            raise ValueError(f"tor_upstream must be host:port, not {value!r}")
+        return value
+
     def decide(self, host: str) -> EgressDecision:
         """Traffic the twin does not answer itself. In tor mode nothing falls back to clearnet."""
         match self.network:
@@ -225,6 +233,8 @@ class GatewayAddon:
         self._config = config
         self._responder = AsyncEtherscanResponder(config.etherscan_rpc)
         self._store = RabbyFixtureStore.load(config.rabby_fixture) if config.rabby_fixture else None
+        if self._log is not None:
+            self._log.close()
         self._log = config.requests_log.open("a")
 
     async def done(self) -> None:
@@ -294,6 +304,8 @@ class MitmGatewayProxy:
     ) -> None:
         self._out, self._port, self._config = out_dir, socks_port, config
         self._proc: subprocess.Popen[bytes] | None = None
+        if not is_port_free(socks_port):
+            raise RuntimeError(f"port {socks_port} is busy on 127.0.0.1")
         out_dir.mkdir(parents=True, exist_ok=True)
         config.requests_log.unlink(missing_ok=True)
         config_file = out_dir / "gateway.json"
@@ -303,14 +315,10 @@ class MitmGatewayProxy:
         argv = [str(mitmdump if mitmdump.exists() else shutil.which("mitmdump") or "mitmdump")]
         argv += ["--listen-host", "127.0.0.1", "--mode", f"socks5@{socks_port}"]
         argv += ["-s", str(Path(__file__).with_name("_gateway_addon.py"))]
-        for opt in (
-            f"confdir={confdir}",
-            f"gateway_config={config_file}",
-            "connection_strategy=lazy",
-        ):
+        # upstream_cert=false: answer with a made-up certificate, never contacting the real host.
+        opts = (f"confdir={confdir}", f"gateway_config={config_file}", "connection_strategy=lazy")
+        for opt in (*opts, "upstream_cert=false"):
             argv += ["--set", opt]
-        # Answer from the certificate mitmproxy makes up, without contacting the real host.
-        argv += ["--set", "upstream_cert=false"]
         with (out_dir / "mitmdump.log").open("wb") as log:
             self._proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
         try:

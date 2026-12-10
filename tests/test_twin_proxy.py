@@ -5,6 +5,7 @@ import base64
 import gzip
 import json
 import shutil
+import socket
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -287,6 +288,23 @@ def test_egress_policy_per_network_mode():
     assert clearnet.decide("example.com") == "deny"
     assert EgressPolicy(network="tor").decide("example.com") == "deny"  # no clearnet fallback
     assert EgressPolicy(network="tor", tor_upstream="127.0.0.1:9080").decide("example.com") == "tor"
+
+
+@pytest.mark.parametrize("bad", ["9080", ":9080", "127.0.0.1:", "127.0.0.1:0", "host:65536", "h:x"])
+def test_egress_policy_rejects_a_malformed_tor_upstream(bad):
+    with pytest.raises(ValueError, match="host:port"):
+        EgressPolicy(network="tor", tor_upstream=bad)
+
+
+def test_gateway_refuses_a_busy_socks_port_before_starting_mitmdump(tmp_path):
+    config = GatewayConfig(egress=EgressPolicy(network="offline"), requests_log=tmp_path / "r")
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        with pytest.raises(RuntimeError, match=f"port {port} is busy"):
+            MitmGatewayProxy(tmp_path, config, socks_port=port)
+    assert not (tmp_path / "mitmdump.log").exists()
 
 
 def _flow(url: str, content: bytes = b"") -> http.HTTPFlow:
