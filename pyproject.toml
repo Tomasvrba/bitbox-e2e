@@ -4,14 +4,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bitbox-e2e"
-version = "0.1.0"
+version = "0.2.0"
 description = "BitBox02 simulator and wallet integration end-to-end tests"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
+    "pydantic>=2.10",
+    "jinja2>=3.1",
     "pillow>=10",
     "python-xlib>=0.33",
     "aiohttp>=3.9",
     "mitmproxy==11.0.2",
+    "playwright==1.64.*",
 ]
 
 [project.scripts]
@@ -20,18 +23,64 @@ e2e = "bitbox_e2e.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "ruff>=0.9",
+    "ruff>=0.17",
+    "basedpyright>=1.28",
+    "vulture>=2.14",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["bitbox_e2e"]
 
 [tool.ruff]
-line-length = 120
-target-version = "py310"
+line-length = 100
+target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
+select = [
+    "E", "F", "W", "I", "UP", "B", "A", "C4", "PIE", "C901", "PLR", "PLW", "PLE", "PLC",
+    "SIM", "PERF", "RET", "ANN", "TC", "TRY", "BLE", "FBT", "ARG", "SLF", "ERA", "PTH",
+    "TID", "RUF", "S101", "S110", "S112",
+]
+ignore = ["TRY003", "PLR2004"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
+
+[tool.ruff.lint.pylint]
+max-branches = 8
+max-statements = 40
+max-returns = 4
+max-args = 5
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "bitbox_e2e.domain.models.StrictModel"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.environ".msg = "Read the environment only in bitbox_e2e.domain.settings; take a Settings."
+"os.getenv".msg = "Read the environment only in bitbox_e2e.domain.settings; take a Settings."
+"typing.Any".msg = "Use a concrete type, a Protocol, or bitbox_e2e.domain.driver_schema.JsonValue."
+"typing.cast".msg = "Narrow with isinstance or validate with a pydantic model instead of cast."
+
+[tool.ruff.lint.per-file-ignores]
+"bitbox_e2e/domain/settings.py" = ["TID251"]
+"tests/**" = ["S101", "ANN", "PLR0913", "FBT"]
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["bitbox_e2e"]
+reportAny = "error"
+reportExplicitAny = "error"
+reportUnknownVariableType = "error"
+reportUnknownMemberType = "error"
+reportUnknownArgumentType = "error"
+reportUnreachable = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportMatchNotExhaustive = "error"
+
+[tool.vulture]
+paths = ["bitbox_e2e"]
+min_confidence = 80
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
