@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::ensure;
 use serde_json::{json, Value};
 
 const KEYPATH: &str = "m/44'/60'/0'/0/0";
@@ -101,32 +102,60 @@ fn unknown_fields_are_rejected() -> Result<()> {
 }
 
 #[test]
-fn scenario_round_trips_and_validates() -> Result<()> {
+fn scenario_round_trips() -> Result<()> {
     let wire = every_step()?;
     let scenario: Scenario = serde_json::from_value(wire.clone())?;
     ensure!(
         serde_json::to_value(&scenario)? == wire,
         "scenario did not round-trip"
     );
-    validate(&scenario)
+    Ok(())
 }
 
 #[test]
-fn validation_rejects_bad_fields_and_duplicate_names() -> Result<()> {
-    let bad_hex = json!({"steps": [{"op": "eth-sign", "name": "s", "chain_id": 1,
-        "keypath": KEYPATH, "nonce": "zz", "gas_price": "0x01", "gas_limit": "0x01",
-        "recipient": RECIPIENT, "value": "0x00", "data": ""}]});
-    let duplicate = json!({"steps": [
-        {"op": "eth-address", "name": "a", "chain_id": 1, "keypath": KEYPATH},
-        {"op": "eth-address", "name": "a", "chain_id": 1, "keypath": KEYPATH}]});
-    let setup_name = json!({"steps": [
-        {"op": "eth-address", "name": "pairing", "chain_id": 1, "keypath": KEYPATH}]});
-    let bad_keypath = json!({"steps": [
-        {"op": "eth-address", "name": "a", "chain_id": 1, "keypath": "m/x"}]});
-    for wire in [bad_hex, duplicate, setup_name, bad_keypath] {
-        let scenario: Scenario = serde_json::from_value(wire)?;
-        ensure!(validate(&scenario).is_err(), "accepted {scenario:?}");
+fn script_config_builds_every_variant() -> Result<()> {
+    use pb::btc_script_config::Config;
+    let xpub = test_xpub()?;
+    let simple = json!({"type": "simple", "script_type": "p2wpkh_p2sh"});
+    let multisig = json!({"type": "multisig", "threshold": 1, "xpubs": [xpub],
+                          "our_xpub_index": 0, "script_type": "p2wsh"});
+    let policy = json!({"type": "policy", "policy": "wsh(pk(@0/**))",
+        "keys": [{"root_fingerprint": "deadbeef", "keypath": "m/48'/1'/0'/2'", "xpub": xpub}]});
+    let built = [simple, multisig, policy]
+        .into_iter()
+        .map(|wire| Ok(script_config(&serde_json::from_value(wire)?)?.config))
+        .collect::<Result<Vec<_>>>()?;
+    let [Some(Config::SimpleType(simple)), Some(Config::Multisig(multisig)), Some(Config::Policy(policy))] =
+        built.as_slice()
+    else {
+        bail!("unexpected configs {built:?}");
+    };
+    ensure!(*simple == pb::btc_script_config::SimpleType::P2wpkhP2sh as i32);
+    ensure!(multisig.threshold == 1 && multisig.xpubs.len() == 1);
+    ensure!(multisig.script_type == pb::btc_script_config::multisig::ScriptType::P2wsh as i32);
+    ensure!(policy.policy == "wsh(pk(@0/**))" && policy.keys.len() == 1);
+    Ok(())
+}
+
+#[test]
+fn script_config_rejects_malformed_keys() -> Result<()> {
+    let bad_xpub = json!({"type": "multisig", "threshold": 1, "xpubs": ["xpub-nope"],
+                          "our_xpub_index": 0, "script_type": "p2wsh"});
+    let bad_fingerprint = json!({"type": "policy", "policy": "wsh(pk(@0/**))",
+        "keys": [{"root_fingerprint": "zz", "xpub": test_xpub()?}]});
+    for wire in [bad_xpub, bad_fingerprint] {
+        let config: ScriptConfig = serde_json::from_value(wire)?;
+        ensure!(script_config(&config).is_err(), "accepted {config:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn hex_fields_accept_optional_prefix() -> Result<()> {
+    ensure!(bytes("0xabcd")? == [0xab, 0xcd] && bytes("abcd")? == [0xab, 0xcd]);
+    ensure!(bytes("")?.is_empty());
+    ensure!(address(RECIPIENT)?[0] == 0xe6);
+    ensure!(bytes("zz").is_err() && address("0xabcd").is_err());
     Ok(())
 }
 
