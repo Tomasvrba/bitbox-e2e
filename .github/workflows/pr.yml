@@ -1,0 +1,319 @@
+name: change
+
+# Runs one change in one BitBox repo against its base and publishes the combined report.
+# Triggered by hand (workflow_dispatch) or from another repo's PR workflow (workflow_call, see
+# ci/pr-caller.yml), where checkboxes in the PR description pick the flows.
+#
+# plan       which flows run (`e2e plan` is the only place that decides) and which image
+# build-sim  base and head simulators, built once for every flow
+# run-flow   one job per flow, in the toolchain image, with the simulators from build-sim
+# publish    the only job with a secret or a write token; it never runs code from the change
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repo the change is in
+        type: choice
+        options: [firmware, app, bridge, api-rs, api-go, api-ts, rabby]
+        default: firmware
+      head:
+        description: Head, a branch or commit
+        required: true
+      head_repo:
+        description: Fork holding head (owner/repo). Empty when head is in the upstream repo.
+        default: ''
+      base:
+        description: Base, a branch or commit of the upstream repo. Empty = its default branch.
+        default: ''
+      pins:
+        description: "Other repos at a fixed version on both sides, e.g. 'firmware=v9.24.0 api-rs=v0.12.0'. Empty = latest."
+        default: ''
+      flows:
+        description: "Only these flows, e.g. 'device wc' (device, app, wc, rabby). Empty = all of the change's."
+        default: ''
+
+  workflow_call:
+    inputs:
+      repo:
+        description: Repo the change is in (firmware, app, bridge, api-rs, api-go, api-ts, rabby)
+        type: string
+        required: true
+      head:
+        description: Head commit SHA or branch
+        type: string
+        required: true
+      head_repo:
+        description: Fork holding head (owner/repo), empty if in the upstream repo
+        type: string
+        default: ''
+      base:
+        description: Base branch or commit of the upstream repo
+        type: string
+        default: ''
+      pins:
+        description: Space-separated repo=ref pins
+        type: string
+        default: ''
+      flows:
+        description: Explicit space-separated flows (overrides PR checkboxes when set)
+        type: string
+        default: ''
+      pr_body:
+        description: PR description Markdown (checkboxes like `- [x] wc` pick flows when `flows` is empty)
+        type: string
+        default: ''
+      pr_number:
+        description: Number of the PR under test, for links in the report (0 = none)
+        type: number
+        default: 0
+      e2e_repo:
+        description: Repository hosting bitbox-e2e (owner/repo). Empty = the repository running this.
+        type: string
+        default: ''
+      e2e_ref:
+        description: Ref of bitbox-e2e to check out. Empty = its default branch.
+        type: string
+        default: ''
+      container_image:
+        description: Toolchain image for building and running. Empty = ghcr.io/<e2e_repo>:latest.
+        type: string
+        default: ''
+    secrets:
+      pages_token:
+        description: Optional PAT with contents:write on e2e_repo to host reports on its gh-pages
+        required: false
+    outputs:
+      flows:
+        description: JSON list of flows that ran
+        value: ${{ jobs.plan.outputs.flows }}
+      summary:
+        description: Rendered summary Markdown for posting as a PR comment
+        value: ${{ jobs.publish.outputs.summary }}
+      report_url:
+        description: URL of the published HTML report (empty if gh-pages publishing was skipped)
+        value: ${{ jobs.publish.outputs.report_url }}
+
+# Code from the refs above builds and runs here: no secrets, read-only token.
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      flows: ${{ steps.plan.outputs.flows }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.e2e_repo || github.repository }}
+          ref: ${{ inputs.e2e_ref }}
+          path: e2e
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - id: plan
+        env:
+          REPO: ${{ inputs.repo }}
+          FLOWS: ${{ inputs.flows }}
+          PR_BODY: ${{ inputs.pr_body }}
+          IMAGE: ${{ inputs.container_image }}
+          E2E_REPO: ${{ inputs.e2e_repo || github.repository }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          flows="$(uv run --project e2e --frozen --no-dev e2e plan --repo "$REPO" \
+            --flows "$FLOWS" --pr-body "$RUNNER_TEMP/pr-body.md")"
+          echo "flows=$flows" >> "$GITHUB_OUTPUT"
+          # GHCR image names must be lowercase; owner names often are not.
+          echo "image=${IMAGE:-ghcr.io/${E2E_REPO,,}:latest}" >> "$GITHUB_OUTPUT"
+
+  build-sim:
+    needs: plan
+    if: ${{ needs.plan.outputs.flows != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: ${{ needs.plan.outputs.image }}
+    env:
+      BITBOX_E2E_CACHE: /tmp/bitbox-e2e-cache
+    steps:
+      # The harness finds its siblings next to a checkout named e2e.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.e2e_repo || github.repository }}
+          ref: ${{ inputs.e2e_ref }}
+          path: e2e
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox02-firmware
+          path: bitbox02-firmware
+          fetch-depth: 0 # base, head and their merge-base
+          submodules: recursive
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: e2e build-sim
+        env:
+          REPO: ${{ inputs.repo }}
+          BASE: ${{ inputs.base }}
+          HEAD: ${{ inputs.head }}
+          HEAD_REPO: ${{ inputs.head_repo }}
+          PINS: ${{ inputs.pins }}
+        run: |
+          uv run --project e2e --frozen --no-dev e2e build-sim --repo "$REPO" --base "$BASE" \
+            --head "$HEAD" --head-repo "$HEAD_REPO" --pins "$PINS"
+          # Artifacts drop the executable bit; a tarball keeps it.
+          tar -C "$BITBOX_E2E_CACHE" -cf sims.tar sims
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-sims
+          path: sims.tar
+          if-no-files-found: error
+          retention-days: 3
+
+  run-flow:
+    needs: [plan, build-sim]
+    name: ${{ matrix.flow }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    container:
+      image: ${{ needs.plan.outputs.image }}
+    env:
+      BITBOX_E2E_CACHE: /tmp/bitbox-e2e-cache
+    strategy:
+      fail-fast: false
+      matrix:
+        flow: ${{ fromJSON(needs.plan.outputs.flows) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.e2e_repo || github.repository }}
+          ref: ${{ inputs.e2e_ref }}
+          path: e2e
+          persist-credentials: false
+      # Full history in every sibling: base and head are checked out from these with
+      # `git clone --shared`, and the device flow reads unit files from the firmware.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox02-firmware
+          path: bitbox02-firmware
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox-api-rs
+          path: bitbox-api-rs
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox02-api-go
+          path: bitbox02-api-go
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox-api-ts
+          path: bitbox-api-ts
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.repo == 'app' || matrix.flow == 'app' || matrix.flow == 'wc'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox-wallet-app
+          path: bitbox-wallet-app
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.repo == 'bridge' || matrix.flow == 'rabby'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: BitBoxSwiss/bitbox-bridge
+          path: bitbox-bridge
+          fetch-depth: 0
+          persist-credentials: false
+      - if: inputs.repo == 'rabby' || matrix.flow == 'rabby'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: RabbyHub/Rabby
+          path: Rabby
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-sims
+          path: sims-artifact
+      - name: Unpack simulators into the cache
+        run: |
+          mkdir -p "$BITBOX_E2E_CACHE"
+          tar -C "$BITBOX_E2E_CACHE" -xf sims-artifact/sims.tar
+      - name: e2e pr
+        env:
+          REPO: ${{ inputs.repo }}
+          BASE: ${{ inputs.base }}
+          HEAD: ${{ inputs.head }}
+          HEAD_REPO: ${{ inputs.head_repo }}
+          PINS: ${{ inputs.pins }}
+          FLOW: ${{ matrix.flow }}
+        # Relative to the workspace: in a container job, runner.temp names a host path.
+        run: |
+          uv run --project e2e --frozen --no-dev e2e pr --repo "$REPO" --base "$BASE" \
+            --head "$HEAD" --head-repo "$HEAD_REPO" --pins "$PINS" --flows "$FLOW" \
+            --out "$GITHUB_WORKSPACE/report"
+      # A runner out of disk or memory gets cancelled without a word in the log.
+      - name: Disk and memory
+        if: ${{ !success() }}
+        run: df -h / "$RUNNER_TEMP" "$BITBOX_E2E_CACHE"; free -m
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-flow-${{ matrix.flow }}
+          path: report
+          if-no-files-found: warn
+
+  # Every flow wrote <report>/<flow>/, so the parts merge by copying. Rendering and publishing only
+  # read those files; nothing from the change under test runs here.
+  publish:
+    needs: [plan, run-flow]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      summary: ${{ steps.publish.outputs.summary }}
+      report_url: ${{ steps.publish.outputs.report_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.e2e_repo || github.repository }}
+          ref: ${{ inputs.e2e_ref }}
+          path: e2e
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - if: ${{ needs.plan.outputs.flows != '[]' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-flow-*
+          path: ${{ runner.temp }}/flows
+          merge-multiple: true
+      - id: publish
+        name: e2e ci-publish
+        env:
+          FLOWS: ${{ needs.plan.outputs.flows }}
+          REPO: ${{ inputs.repo }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          E2E_REPO: ${{ inputs.e2e_repo || github.repository }}
+          CALLER_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          PAGES_TOKEN: ${{ secrets.pages_token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --project e2e --frozen --no-dev e2e ci-publish --flows "$FLOWS" --repo "$REPO" \
+            --pr-number "${PR_NUMBER:-0}" --parts "$RUNNER_TEMP/flows" --out "$RUNNER_TEMP/report" \
+            --e2e-repo "$E2E_REPO" --caller-repo "$CALLER_REPO" --run-id "$RUN_ID" \
+            --github-output "$GITHUB_OUTPUT" --step-summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-report
+          path: ${{ runner.temp }}/report
+          if-no-files-found: warn
