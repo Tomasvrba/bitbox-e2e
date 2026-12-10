@@ -24,8 +24,14 @@ from bitbox_e2e.twin.protocols import (
     EvmTwin,
     GatewayProxy,
     SimulatorKind,
+    SimulatorProvider,
 )
-from bitbox_e2e.twin.proxy import EgressPolicy, GatewayConfig, MitmGatewayProxy
+from bitbox_e2e.twin.proxy import (
+    WALLETCONNECT_HOSTS,
+    EgressPolicy,
+    GatewayConfig,
+    MitmGatewayProxy,
+)
 
 __all__ = ["ManagedTwinEnv", "TwinEnvOptions", "TwinFactories"]
 
@@ -37,8 +43,13 @@ class _Closeable(Protocol):
 
 def _device(env: "ManagedTwinEnv") -> DeviceTwin:
     o = env.options
+    binary = (
+        o.simulator
+        if isinstance(o.simulator, Path)
+        else o.simulator.simulator(env.config, o.simulator_kind)
+    )
     return SimulatorDevice(
-        o.simulator, o.out_dir / "device", kind=o.simulator_kind, product=env.config.product
+        binary, o.out_dir / "device", kind=o.simulator_kind, product=env.config.product
     )
 
 
@@ -47,13 +58,18 @@ def _evm(env: "ManagedTwinEnv") -> EvmTwin:
 
 
 def _gateway(env: "ManagedTwinEnv") -> GatewayProxy:
-    out = env.options.out_dir / "gateway"
-    evm = env.evm
+    o, evm = env.options, env.evm
+    out = o.out_dir / "gateway"
+    egress = EgressPolicy(
+        network=env.config.network,
+        clearnet_allowlist=o.clearnet_allowlist,
+        tor_upstream=o.tor_upstream,
+    )
     config = GatewayConfig(
-        egress=EgressPolicy(network=env.config.network, tor_upstream=env.options.tor_upstream),
+        egress=egress,
         requests_log=out / "requests.jsonl",
         etherscan_rpc={str(c): evm.rpc_url(c) for c in evm.chain_ids} if evm else {},
-        rabby_fixture=env.options.rabby_fixture,
+        rabby_fixture=o.rabby_fixture,
     )
     return MitmGatewayProxy(out, config)
 
@@ -101,11 +117,13 @@ class TwinFactories:
 class TwinEnvOptions:
     settings: Settings
     out_dir: Path
-    simulator: Path
+    # A built simulator, or what builds or fetches it for the twin's firmware ref.
+    simulator: Path | SimulatorProvider
     simulator_kind: SimulatorKind = "headless"
     servewallet: Path | None = None
     bridge_binary: Path | None = None
     rabby_fixture: Path | None = None
+    clearnet_allowlist: frozenset[str] = WALLETCONNECT_HOSTS
     tor_upstream: str | None = None
     browser: BrowserOptions = field(default_factory=BrowserOptions)
     factories: TwinFactories = field(default_factory=TwinFactories)

@@ -13,6 +13,7 @@ from playwright.sync_api import sync_playwright
 
 from bitbox_e2e.domain import CHAINS, Settings, TwinCapability, TwinConfig, TwinProfile
 from bitbox_e2e.twin import browser as browser_mod
+from bitbox_e2e.twin import env as env_mod
 from bitbox_e2e.twin._proc import free_port, is_port_free
 from bitbox_e2e.twin.app import (
     SERVEWALLET_PORT,
@@ -23,6 +24,7 @@ from bitbox_e2e.twin.app import (
 from bitbox_e2e.twin.browser import BrowserOptions, PlaywrightBrowserTwin, build_launch_options
 from bitbox_e2e.twin.env import ManagedTwinEnv, TwinEnvOptions, TwinFactories
 from bitbox_e2e.twin.evm import AnvilCluster
+from bitbox_e2e.twin.proxy import WALLETCONNECT_HOSTS, GatewayConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = Settings.from_env()
@@ -346,6 +348,65 @@ def test_env_tears_down_what_started_when_a_part_fails(tmp_path):
         "start device", "start evm", "start gateway", "start bridge", "fail app",
         "stop bridge", "stop gateway", "stop evm", "stop device",
     ]  # fmt: skip
+
+
+def test_env_resolves_the_simulator_through_a_provider(tmp_path, monkeypatch):
+    asked: list[tuple[TwinConfig, str]] = []
+    built: list[tuple[Path, str, str]] = []
+
+    class Provider:
+        def simulator(self, twin: TwinConfig, kind: str, /) -> Path:
+            asked.append((twin, kind))
+            return tmp_path / "built-sim"
+
+    def device(binary: Path, _out: Path, *, kind: str, product: str) -> Part:
+        built.append((binary, kind, product))
+        return Part("device", [])
+
+    monkeypatch.setattr(env_mod, "SimulatorDevice", device)
+    f = TwinFactories()  # only the device starts, and its default factory is the one under test
+    config = TwinConfig()
+    opts = TwinEnvOptions(
+        settings=SETTINGS,
+        out_dir=tmp_path,
+        simulator=Provider(),
+        simulator_kind="graphical",
+        factories=f,
+    )
+    with ManagedTwinEnv(config, profile(), opts):
+        pass
+    assert asked == [(config, "graphical")]
+    assert built == [(tmp_path / "built-sim", "graphical", config.product)]
+    with ManagedTwinEnv(config, profile(), env_options(tmp_path, f)):
+        pass
+    assert built[-1] == (tmp_path / "sim", "headless", config.product)
+
+
+def test_env_gives_the_gateway_its_clearnet_allowlist(tmp_path, monkeypatch):
+    configs: list[GatewayConfig] = []
+
+    def gateway(_out: Path, config: GatewayConfig) -> Part:
+        configs.append(config)
+        return Part("gateway", [])
+
+    monkeypatch.setattr(env_mod, "MitmGatewayProxy", gateway)
+    f = TwinFactories(device=factories([]).device)
+    opts = TwinEnvOptions(
+        settings=SETTINGS,
+        out_dir=tmp_path,
+        simulator=tmp_path / "sim",
+        clearnet_allowlist=frozenset({"relay.example.org"}),
+        tor_upstream="127.0.0.1:9080",
+        factories=f,
+    )
+    with ManagedTwinEnv(TwinConfig(network="clearnet"), profile(TwinCapability.GATEWAY), opts):
+        pass
+    (config,) = configs
+    assert config.egress.clearnet_allowlist == frozenset({"relay.example.org"})
+    assert config.egress.decide("relay.example.org") == "allow"
+    assert config.egress.decide("relay.walletconnect.org") == "deny"
+    assert config.egress.tor_upstream == "127.0.0.1:9080"
+    assert env_options(tmp_path, f).clearnet_allowlist == WALLETCONNECT_HOSTS
 
 
 def test_env_real_bridge_needs_a_binary(tmp_path):
