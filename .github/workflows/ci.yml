@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  python:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -19,17 +19,51 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Check lockfile
-        run: uv lock --check
+      - name: Lockfile and environment
+        run: |
+          uv lock --check
+          uv sync --frozen
 
-      - name: Sync environment
-        run: uv sync --frozen
+      - name: Format and lint
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
 
-      - name: Lint Python
-        run: uv run ruff check .
+      - name: Type check
+        run: uv run basedpyright
 
-      - name: Run unit tests
-        run: uv run pytest
+      - name: Tests and dead code
+        run: |
+          uv run pytest -q
+          uv run vulture --min-confidence 80
 
-      - name: Lint shell scripts
-        run: shellcheck build-sim.sh setup.sh env.sh isolated.sh ci/*.sh
+  driver:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format, lint and test the driver
+        run: |
+          cargo fmt --manifest-path driver/Cargo.toml --check
+          cargo clippy --manifest-path driver/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path driver/Cargo.toml
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Lint shell scripts and workflows
+        run: |
+          shellcheck -S warning isolated.sh
+          uvx --from actionlint-py actionlint

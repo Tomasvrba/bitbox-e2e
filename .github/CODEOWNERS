@@ -1,0 +1,7 @@
+# The quality gates themselves: changes here need the maintainer's review.
+/pyproject.toml @Tomasvrba
+/uv.lock @Tomasvrba
+/tests/test_architecture.py @Tomasvrba
+/driver/Cargo.toml @Tomasvrba
+/.github/workflows/ci.yml @Tomasvrba
+/.github/CODEOWNERS @Tomasvrba
