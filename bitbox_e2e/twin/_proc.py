@@ -13,6 +13,7 @@ from typing import IO
 
 __all__ = [
     "atomic_install",
+    "end_process",
     "env_argv",
     "file_lock",
     "free_port",
@@ -60,17 +61,22 @@ def wait_tcp(port: int, proc: "subprocess.Popen[bytes] | None", timeout_s: float
     wait_until(ready, f"127.0.0.1:{port}", timeout_s)
 
 
-def stop_process(proc: "subprocess.Popen[bytes] | subprocess.Popen[str] | None") -> None:
-    """Terminate, then kill what ignores SIGTERM. Also closes the pipes we opened to it."""
-    if proc is None:
-        return
-    if proc.poll() is None:
+def end_process(proc: "subprocess.Popen[bytes] | subprocess.Popen[str] | None") -> None:
+    """Terminate, then kill what ignores SIGTERM. Leaves its pipes open for readers to drain."""
+    if proc is not None and proc.poll() is None:
         proc.terminate()
         try:
             _ = proc.wait(5)
         except subprocess.TimeoutExpired:
             proc.kill()
             _ = proc.wait()
+
+
+def stop_process(proc: "subprocess.Popen[bytes] | subprocess.Popen[str] | None") -> None:
+    """end_process, then closes the pipes we opened to it."""
+    if proc is None:
+        return
+    end_process(proc)
     streams: Iterable[IO[bytes] | IO[str] | None] = (proc.stdin, proc.stdout, proc.stderr)
     for stream in streams:
         if stream is not None:

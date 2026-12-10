@@ -17,7 +17,7 @@ from PIL import Image
 
 from bitbox_e2e.domain import Screen
 from bitbox_e2e.domain.models import Product
-from bitbox_e2e.twin._proc import env_argv, free_port, stop_process
+from bitbox_e2e.twin._proc import end_process, env_argv, free_port, stop_process
 from bitbox_e2e.twin.driver_exec import run_driver
 from bitbox_e2e.twin.protocols import SimulatorKind
 from bitbox_e2e.twin.recorder import DeviceRecorder
@@ -128,6 +128,7 @@ class SimulatorDevice:
         self._xvfb: XvfbDisplay | None = None
         self._window: X11Window | None = None
         self._graphical: GraphicalSimulator | None = None
+        self._pump_thread: threading.Thread | None = None
         self._cond = threading.Condition(threading.Lock())
         self._parser = ScreenParser()
         self._step = "boot"
@@ -194,7 +195,8 @@ class SimulatorDevice:
             proc, line = self._spawn_headless(self._port)
             if line.startswith("Listening on port"):
                 self._proc = proc
-                threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
+                self._pump_thread = threading.Thread(target=self._pump, args=(proc,), daemon=True)
+                self._pump_thread.start()
                 return
             stop_process(proc)
         raise RuntimeError(f"headless simulator did not listen after {attempts} attempt(s)")
@@ -276,8 +278,13 @@ class SimulatorDevice:
         return buf.getvalue()
 
     def close(self) -> None:
-        stop_process(self._proc)
-        self._proc = None
+        # The pump must reach EOF before its stdout and the log it writes to are closed.
+        proc, self._proc = self._proc, None
+        end_process(proc)
+        if self._pump_thread is not None:
+            self._pump_thread.join(2.0)
+            self._pump_thread = None
+        stop_process(proc)
         if self._window is not None:
             self._window.close()
             self._window = None
