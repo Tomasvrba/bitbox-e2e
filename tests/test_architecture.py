@@ -42,7 +42,8 @@ ALLOWED: Mapping[str, frozenset[str]] = {
 REGISTRIES: Mapping[str, type[Enum]] = {"FLOW_REGISTRY": FlowId, "API_ADAPTERS": ApiSuite}
 
 _BARE_NOQA = re.compile(r"#\s*noqa(?!:\s*[A-Z]+[0-9]+)", re.IGNORECASE)
-_BARE_IGNORE = re.compile(r"#\s*(type|pyright):\s*ignore(?!\[)")
+# The brackets must name at least one rule; `ignore[]` suppresses as much as a bare `ignore`.
+_BARE_IGNORE = re.compile(r"#\s*(type|pyright):\s*ignore(?!\[\s*[\w-]+(\s*,\s*[\w-]+)*\s*\])")
 
 
 def python_files() -> list[Path]:
@@ -209,6 +210,10 @@ def test_checkers_catch_violations() -> None:
     assert (
         len(bare_suppressions("x = 1  # noqa\ny = 2  # type: ignore\nz = 3  # noqa: E501\n")) == 2
     )
+    empty = "a = 1  # type: ignore[]\nb = 2  # pyright: ignore[ ]\nc = 3  # type: ignore[,]\n"
+    assert len(bare_suppressions(empty)) == 3
+    named = "a = 1  # type: ignore[attr-defined]\nb = 2  # pyright: ignore[reportFoo, reportBar]\n"
+    assert not bare_suppressions(named)
     assert uses_spec_from_file_location(
         ast.parse("import importlib.util as u\nu.spec_from_file_location")
     )
