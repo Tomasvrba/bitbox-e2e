@@ -76,22 +76,18 @@ class FakeSimulator:
     """A TCP server speaking U2F-HID that answers each message with its payload reversed.
     Records, at every accept, whether an earlier connection was still open."""
 
+    # A closed peer's FIN ends its handler in well under a millisecond; one left open stays
+    # blocked in recv() however long we wait.
+    DRAIN_S = 0.25
+
     def __init__(self) -> None:
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
         self.open: set[socket.socket] = set()
         self.accepted = 0
         self.overlaps = 0
         threading.Thread(target=self._serve, daemon=True).start()
-
-    def _still_open(self, conn: socket.socket) -> bool:
-        try:
-            return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
 
     def _serve(self) -> None:
         while True:
@@ -99,45 +95,67 @@ class FakeSimulator:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with self.lock:
-                self.accepted += 1
-                self.overlaps += sum(self._still_open(c) for c in self.open)
-                self.open.add(conn)
+            self._register(conn)
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
+    def _register(self, conn: socket.socket) -> None:
+        with self.cond:
+            # Peeking for EOF at accept time gave false positives: the old connection's FIN
+            # can still be in flight, or sit behind unread bytes. Let it drain first.
+            prev = set(self.open)
+            _ = self.cond.wait_for(lambda: not prev & self.open, self.DRAIN_S)
+            self.overlaps += len(prev & self.open)
+            self.open.add(conn)
+            self.accepted += 1
+            self.cond.notify_all()
+
+    def wait_accepted(self, n: int, timeout: float) -> bool:
+        with self.cond:
+            return self.cond.wait_for(lambda: self.accepted >= n, timeout)
+
     def _handle(self, conn: socket.socket) -> None:
-        with conn:
-            while True:
-                first = self._read(conn)
-                if first is None:
-                    break
-                cid, cmd, n = struct.unpack(">IBH", first[:7])
-                payload = first[7 : 7 + min(n, 57)]
-                while len(payload) < n:
-                    pkt = self._read(conn)
-                    if pkt is None:
-                        return
-                    payload += pkt[5 : 5 + min(n - len(payload), 59)]
-                conn.sendall(bridge.hid_packets(_make_frame(cid, cmd, payload[::-1])))
-        with self.lock:
-            self.open.discard(conn)
+        try:
+            with conn:
+                while (first := self._read(conn)) is not None:
+                    cid, cmd, n = struct.unpack(">IBH", first[:7])
+                    payload = first[7 : 7 + min(n, 57)]
+                    while len(payload) < n:
+                        if (pkt := self._read(conn)) is None:
+                            return
+                        payload += pkt[5 : 5 + min(n - len(payload), 59)]
+                    conn.sendall(bridge.hid_packets(_make_frame(cid, cmd, payload[::-1])))
+        except OSError:  # the bridge reset it on takeover
+            pass
+        finally:
+            with self.cond:
+                self.open.discard(conn)
+                self.cond.notify_all()
 
     def _read(self, conn: socket.socket) -> bytes | None:
         buf = b""
         while len(buf) < 64:
-            try:
-                chunk = conn.recv(64 - len(buf))
-            except OSError:  # the bridge reset it on takeover
-                chunk = b""
-            if not chunk:
-                with self.lock:
-                    self.open.discard(conn)
+            if not (chunk := conn.recv(64 - len(buf))):
                 return None
             buf += chunk
         return buf
 
     def close(self) -> None:
         self.sock.close()
+
+
+def test_fake_simulator_detects_a_connection_left_open():
+    sim = FakeSimulator()
+    try:
+        with socket.create_connection(("127.0.0.1", sim.port)):
+            assert sim.wait_accepted(1, 5)
+            with socket.create_connection(("127.0.0.1", sim.port)):
+                assert sim.wait_accepted(2, 5)
+        assert sim.overlaps == 1
+        with socket.create_connection(("127.0.0.1", sim.port)):
+            assert sim.wait_accepted(3, 5)
+        assert sim.overlaps == 1  # both earlier connections were closed first
+    finally:
+        sim.close()
 
 
 @pytest.fixture
@@ -217,6 +235,9 @@ def test_concurrent_sockets_never_share_the_simulator(sim_and_bridge):
     async def run() -> None:
         async with aiohttp.ClientSession() as s:
             sockets = await asyncio.gather(*(s.ws_connect(url) for _ in range(4)))
+            # The handshake completes before the takeover queues on the bridge lock, so wait
+            # until every takeover ran; otherwise an early socket may still answer.
+            assert await asyncio.to_thread(sim.wait_accepted, 4, 10.0)
             alive = []
             for ws in sockets:
                 with contextlib.suppress(TimeoutError, TypeError, aiohttp.ClientError):
@@ -224,6 +245,9 @@ def test_concurrent_sockets_never_share_the_simulator(sim_and_bridge):
                         alive.append(ws)
             assert len(alive) == 1
             for ws in sockets:
+                if ws not in alive:
+                    msg = await asyncio.wait_for(ws.receive(), 5)
+                    assert msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED)
                 await ws.close()
 
     asyncio.run(run())

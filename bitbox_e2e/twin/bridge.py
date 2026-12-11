@@ -181,8 +181,14 @@ class _BridgeHandlers:
             except (ValueError, struct.error) as e:
                 self.log(f"message ignored: {e}")  # like the real bridge: drop it, keep the socket
                 continue
-            session.writer.write(packets)
-            await session.writer.drain()
+            # A takeover may have closed our simulator connection; never write into it.
+            if self._state.current is not session or session.writer.is_closing():
+                break
+            try:
+                session.writer.write(packets)
+                await session.writer.drain()
+            except (ConnectionError, RuntimeError):
+                break
 
     async def _take_over(self, ws: web.WebSocketResponse) -> _Session | None:
         """Ends the previous session, then connects this socket to the simulator."""
@@ -201,7 +207,9 @@ class _BridgeHandlers:
 
     async def socket(self, request: web.Request) -> web.StreamResponse:
         _check_path(request)
-        ws = web.WebSocketResponse(max_msg_size=0)
+        # A short close timeout: a stale client that never answers our close frame (Rabby opens a
+        # new socket without closing the old one) must not stall the takeover for aiohttp's 10 s.
+        ws = web.WebSocketResponse(max_msg_size=0, timeout=1.0)
         _ = await ws.prepare(request)
         session = await self._take_over(ws)
         if session is None:
