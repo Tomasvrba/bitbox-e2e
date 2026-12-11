@@ -536,3 +536,17 @@ def test_workflow_commands_run_end_to_end(world: World, capsys: pytest.CaptureFi
     assert all((out / src).is_file() for src in img_srcs(out / "report.html"))
     assert "BitBox E2E WARN" in (temp / "step-summary.md").read_text()
     assert "report_url=\n" in (temp / "output").read_text()
+
+
+def test_pr_workflow_container_jobs_set_pythonpath() -> None:
+    # The image's editable install points at /work and UV_NO_SYNC=1 stops uv re-linking it, so
+    # container jobs find bitbox_e2e only through PYTHONPATH; setup-uv would shadow the image's uv.
+    text = (ROOT / ".github" / "workflows" / "pr.yml").read_text().split("\njobs:\n", 1)[1]
+    jobs = dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n)*)", text, re.MULTILINE))
+    container_jobs = {name: body for name, body in jobs.items() if "\n    container:\n" in body}
+    assert sorted(container_jobs) == ["build-sim", "run-flow"]
+    for body in container_jobs.values():
+        env = re.search(r"^    env:\n((?:      .*\n)*)", body, re.MULTILINE)
+        assert env is not None
+        assert "      PYTHONPATH: ${{ github.workspace }}/e2e\n" in env.group(1)
+        assert "astral-sh/setup-uv" not in body
