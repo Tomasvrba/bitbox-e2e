@@ -83,3 +83,5 @@ COPY pyproject.toml uv.lock ./
 RUN mkdir bitbox_e2e && touch bitbox_e2e/__init__.py \
     && uv sync --frozen --no-cache \
     && rm -rf /work/bitbox_e2e /work/pyproject.toml /work/uv.lock
+# /opt/venv is pre-synced; prevent `uv run` from attempting PyPI/venv writes in --network=none runs.
+ENV UV_NO_SYNC=1
