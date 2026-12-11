@@ -108,11 +108,8 @@ def exact_key(method: str, host: str, path: str, content: bytes) -> str:
     values naming the extension (chrome-extension://<id>) depend on its unpacked path, so
     they are left out."""
     u = urlsplit(path)
-    query = sorted(
-        (k, v)
-        for k, v in parse_qsl(u.query, keep_blank_values=True)
-        if not v.startswith("chrome-extension://")
-    )
+    pairs = parse_qsl(u.query, keep_blank_values=True)
+    query = sorted((k, v) for k, v in pairs if not v.startswith("chrome-extension://"))
     try:
         body = json.dumps(_JSON.validate_json(content), sort_keys=True, separators=(",", ":"))
     except ValueError:
@@ -151,9 +148,7 @@ class RabbyFixtureStore:
         if entry is None:
             return None
         body = (
-            base64.b64decode(entry.b64)
-            if isinstance(entry, BinaryResponse)
-            else entry.text.encode()
+            entry.text.encode() if isinstance(entry, TextResponse) else base64.b64decode(entry.b64)
         )
         return http.Response.make(entry.status, body, entry.headers)
 
@@ -260,9 +255,8 @@ class GatewayAddon:
         text = req.get_text() or "" if req.method == "POST" else ""
         body = dict(parse_qsl(text, keep_blank_values=True))
         reply = await responder.handle(req.method, req.path, query, body)
-        flow.response = http.Response.make(
-            reply.status, reply.body, {"content-type": reply.content_type}
-        )
+        headers = {"content-type": reply.content_type}
+        flow.response = http.Response.make(reply.status, reply.body, headers)
         self._write(flow, {"handler": "etherscan", "decision": "answered", "etherscan": reply.log})
 
     def _rabby(self, flow: http.HTTPFlow, store: RabbyFixtureStore) -> None:
