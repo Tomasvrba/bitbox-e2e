@@ -3,5 +3,8 @@
 /uv.lock @Tomasvrba
 /tests/test_architecture.py @Tomasvrba
 /driver/Cargo.toml @Tomasvrba
+/Dockerfile @Tomasvrba
 /.github/workflows/ci.yml @Tomasvrba
+/.github/workflows/pr.yml @Tomasvrba
+/.github/workflows/docker.yml @Tomasvrba
 /.github/CODEOWNERS @Tomasvrba
